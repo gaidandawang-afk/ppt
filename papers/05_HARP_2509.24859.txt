@@ -1,0 +1,2228 @@
+HARP: Orchestrating Automated Parallel Training on
+Heterogeneous GPU Clusters
+Antian Liang1,∗, Zhigang Zhao1,2,∗, Kai Zhang1,†, Xuri Shi1, Chuantao Li2, Chunxiao Wang2,
+Zhenying He1, Yinan Jing1, X. Sean Wang1
+1Fudan University, Shanghai, China
+2Shandong Computer Science Center (National Supercomputer Center in Jinan), Jinan, Shandong, China
+∗Equal contribution, †Corresponding author.
+{atliang23,zgzhao21}@m.fudan.edu.cn,zhangk@fudan.edu.cn,xrshi23@m.fudan.edu.cn
+chuantaolisdsc@gmail.com,wangchx@sdas.org,{zhenying,jingyn,xywangCS}@fudan.edu.cn
+Abstract
+With the rapid evolution of GPU architectures, the hetero-
+geneity of model training infrastructures is steadily increas-
+ing. In such environments, effectively utilizing all available
+heterogeneous accelerators becomes critical for distributed
+model training. However, existing frameworks, which are
+primarily designed for homogeneous clusters, often exhibit
+significant resource underutilization when deployed on het-
+erogeneous accelerators and networks. In this paper, we
+present Harp, an automated parallel training framework
+designed specifically for heterogeneous clusters. Harp intro-
+duces a fine-grained planner that efficiently searches a wide
+space for the inter-operator parallel strategy, enabling Harp
+to alleviate communication overheads while maintaining bal-
+anced loads across heterogeneous accelerators. In addition,
+Harp implements a heterogeneity-aware 1F1B scheduler that
+adaptively adjusts the execution timing and ordering of mi-
+crobatches based on network characteristics, maximizing
+computation–communication overlap under cross-cluster
+interconnects while incurring only minimal memory over-
+head. Our evaluation results show that Harp can deliver
+1.3×–1.6× higher performance on heterogeneous clusters
+than state-of-the-art training frameworks.
+CCS Concepts:•Computing methodologies → Parallel
+computing methodologies;Machine learning;•Com-
+puter systems organization→Cloud computing.
+Keywords:Distributed Training, Heterogeneous GPU Clus-
+ters
+ACM Reference Format:
+Antian Liang1,∗, Zhigang Zhao1,2,∗, Kai Zhang1,†, Xuri Shi1, Chuan-
+tao Li 2, Chunxiao Wang 2, Zhenying He 1, Yinan Jing 1, X. Sean
+Wang1. 2026. HARP: Orchestrating Automated Parallel Training on
+This work is licensed under a Creative Commons Attribution 4.0 Interna-
+tional License.
+EUROSYS ’26, Edinburgh, Scotland Uk
+©2026 Copyright held by the owner/author(s).
+ACM ISBN 979-8-4007-2212-7/2026/04
+https://doi.org/10.1145/3767295.3803603
+Heterogeneous GPU Clusters. In21st European Conference on Com-
+puter Systems (EUROSYS ’26), April 27–30, 2026, Edinburgh, Scotland
+Uk.ACM, New York, NY, USA, 21 pages.https://doi.org/10.1145/
+3767295.3803603
+1 Introduction
+In the pursuit of higher performance and broader applica-
+bility, the scale of deep learning models has rapidly grown
+to 𝑂( 1012–1013) parameters in recent years (e.g., LLaMA-3
+series, GPT models)[1, 2, 20, 21]. Meeting this demand re-
+quires massive device memory and computation resources,
+which model developers typically address by deploying large
+homogeneous clusters composed of identical accelerators.
+Compared to large homogeneous clusters, heterogeneous
+clusters are often more accessible. First, due to transitional
+upgrades, organizations typically accumulate hardware over
+multiple years. With hardware vendors like NVIDIA releas-
+ing new architectures on an annual cycle, resource pools
+naturally become more heterogeneous over time. Second,
+high-end homogeneous resources are frequently scarce. In
+cloud environments, provisioning a large homogeneous clus-
+ter within a single availability zone often entails prohibitive
+wait times. For instance, it has been reported that acquir-
+ing 8 × A100 GPUs on-demand in a single zone on Google
+Cloud Platform (GCP) can require up to 7 hours of waiting.
+In contrast, provisioning 4 × A100 GPUs across two separate
+zones takes only approximately 2 hours on average [6, 25].
+This makes cross-zone, geo-distributed clusters significantly
+more accessible.
+Model developers typically rely on distributed frameworks
+such as Megatron [8, 16, 24], DeepSpeed [22], and Alpa [37]
+for large-scale training. However, directly deploying these
+frameworks on dynamic, heterogeneous, and geo-distributed
+clusters leads to severe resource underutilization. Figure 1 il-
+lustrates a representative heterogeneous cluster, where train-
+ing tasks must contend with the challenges of computational
+heterogeneity and network heterogeneity. Regardingcom-
+putational heterogeneity, frameworks for training on ho-
+mogeneous clusters typically assume all accelerators have
+identical computation and memory capacities, thereby as-
+signing equal workloads to them, causing significant load
+arXiv:2509.24859v2  [cs.DC]  4 May 2026
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Antian Liang et al.
+Homo subCluster 1 in zone A (H20)
+WAN: 5 Gbps
+Region-A
+100 Gbps
+Homo subCluster 3 (H100) 400 Gbps
+Region-B
+LAN: 50 Gbps
+Homo subCluster 2 in zone B (A100) 200 Gbps
+RoCE
+InfiniBand
+InfiniBand
+us-central1-b
+Figure 1.Example heterogeneous cluster composed of multi-
+ple homogeneous subclusters, with fast interconnects within
+subclusters but slower interconnects across them.
+imbalancing. Regardingnetwork heterogeneity, homoge-
+neous subclusters distributed across different regions must
+often communicate over low-bandwidth interconnects (e.g.,
+1–10 Gbps [26, 31, 32]), whereas intra-subcluster communica-
+tion typically enjoys high-bandwidth interconnects ranging
+from 10 to 800 Gbps [17]. This vast disparity in bandwidth
+causes inter-cluster communication to become a severe per-
+formance bottleneck, significantly slowing down the entire
+training process. The combined impact of these computing
+and networking heterogeneity has been shown to drastically
+reduce training throughput in practice. For instance, Um et
+al. [26] reported that applying Alpa to train a Mixture-of-
+Experts (MoE) model on a mixed P100-V100 cluster resulted
+in up to a7.4×performance degradation.
+To better exploit heterogeneous resources, recent stud-
+ies [26, 31, 35] have focused on the automated planning of
+heterogeneous parallel strategies by exploring the search
+space along intra-operator parallelism (e.g., data and ten-
+sor parallelism) and inter-operator parallelism (e.g., pipeline
+parallelism). For example, Metis [26] and HexiScale [31] in-
+vestigate: (1) intra-operator (op) search space, where model
+or data tensors can be asymmetrically sliced so that hetero-
+geneous accelerators executing the same operator in par-
+allel are each assigned proportionally balanced workloads;
+and PipePar and Sailor [ 33] focus on (2) inter-op search
+space, where the computation graph can be partitioned into
+pipeline stages with different workloads so that these stages
+are mapped onto accelerators with different capabilities,
+thereby achieving balanced execution across the pipeline.
+While these systems achieve higher throughput than directly
+deploying frameworks originally designed for homogeneous
+clusters in heterogeneous environments, they still fail to
+reach the expected utilization (measured as Model FLOP
+Utilization, MFU) of heterogeneous clusters. For instance,
+as reported by Yan et al. [ 31], training LLaMA-2 30B on a
+heterogeneous cluster yields only 17.1% and 28.0% MFU with
+Metis and HexiScale, respectively.
+We analyze experimental results on heterogeneous clus-
+ters and observe that this under-utilization stems from three
+key factors.i)Expensive cross-cluster intra-op communica-
+tion.Exploring both intra- and inter-op search spaces can
+indeed improve load balance across heterogeneous accelera-
+tors. However, applying intra-op parallelism across subclus-
+ters connected by slow interconnects introduces substantial
+collective communication overhead [ 26, 31, 34]. In HexiS-
+cale’s experiments [31], the overhead of communication is
+reported to be about 50% of the total computation overhead.
+ii)Limited inter-op search space.The search space of inter-op
+parallel strategies scales with the number of operators in
+the computation graph, where a large-scale model typically
+consists of10 4–105 operators. Exhaustively planning across
+this space is prohibitively expensive. To reduce the cost,
+existing systems cluster operators into coarse-grained lay-
+ers for planning [25, 31, 37]. However, planning at a coarse
+layer granularity often fail to generate a balanced strategy
+on heterogeneous clusters, as it prevents precise alignment
+between pipeline stage workloads and the computational
+capacities of heterogeneous accelerators. For instance, ex-
+periments with PipePar [33] on training ResNet-50 using a
+heterogeneous GPU cluster showed that the best strategy
+still left the longest stage with 1.5× the compute cost of the
+shortest stage. Planning at a finer granularity can narrow
+this gap, but the overhead grows rapidly as the granularity
+increases, quickly becoming prohibitive. Our experiments
+show that training a GPT-39B model on 32V100–32A100
+heterogeneous cluster can achieve balanced loads only at a
+granularity on the order of102 layers. However, it takes more
+than five days to derive the parallel strategy with such a fine
+granularity, which is impractical.iii)Cross-cluster inter-stage
+communication stalls computation.When inter-op parallelism
+spans multiple subclusters, limited cross-cluster bandwidth
+often causes inter-stage communication to block computa-
+tion, leading to substantial pipeline bubbles. Although recent
+pipeline schedulers can partially hide this latency by launch-
+ing additional forward microbatches during warmup, they
+are unaware of network heterogeneity and thus can hide
+only up to 50% of the theoretical upper bound on inter-stage
+communication latency, while incurring substantial memory
+overhead from buffering nearly2 × intermediate results [38].
+To bridge this gap, we introduceHarp, an automated
+framework for distributed parallel training deep learning
+models. Our key contributions are:
+(1) Fine-grained inter-op parallel strategy planner.To
+bypass prohibitive cross-cluster collective communication,
+Harpstrategically confines intra-op parallelism within ho-
+mogeneous subclusters and elevates inter-op planning to a
+significantly finer layer granularity than existing approaches
+to reclaim the lost search space. To overcome the planning
+overhead, we introduce a set of aggressive pruning and par-
+allelization techniques. Specifically, We heuristically identify
+repeated modules to eliminate redundant profiling, preserv-
+ing the computational graph’s structural hierarchy. This
+design preserves the structural information in the original
+
+HARP: Orchestrating Automated Parallel Training on Heterogeneous GPU Clusters EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+graph, which can then be exploited to extensively prune
+the profiling process. Building on this, we design a dynamic
+programming (DP) search algorithm to efficiently generate
+heterogeneous inter-op parallel strategies at fine layer granu-
+larity, enhanced with several system-level optimizations, in-
+cluding sparsity indexing, bidirectional pruning, and batched
+parallel search, which systematically accelerate the search-
+ing process. These optimizations enableHarpto generate
+load-balanced strategies on fine layer granularity within
+minutes rather than days.
+(2) Heterogeneity-aware 1F1B scheduler.Harpformu-
+lates communication–latency hiding as an optimization prob-
+lem, optimizing the execution timing and ordering of micro-
+batches at each stage. We model pipeline execution latency
+with a directed acyclic graph (DAG) abstraction and derive
+the H-1F1B scheduling strategy, which we formally prove
+to achieve the theoretical upper bound on the amount of
+communication latency that can be hidden, while incurring
+only minimal additional memory overhead.
+(3) Evaluations.We implementHarp, evaluating it on clus-
+ters of up to 64 V100 and A100 GPUs. Across diverse hetero-
+geneous settings,Harpachieves1 .3×–1.6× higher through-
+put than state-of-the-art baseline. Moreover, on heteroge-
+neous clusters where cross-cluster interconnects are limited
+to 5 Gbps,Harpdelivers throughput comparable to Mega-
+tron (latest version) running on homogeneous clusters fully
+connected via 200 Gbps RDMA, under the same theoretical
+peak FLOP/s. 1
+2 Background and Motivations
+2.1 Background on Distributed Parallel Training
+Distributed training partitions the model and training data
+into smaller units for parallel execution across multiple accel-
+erators. To achieve this, the system employs several parallel
+strategies, which typically includes intra-op parallelism (e.g.,
+data [22] or tensor [24] parallelism) and inter-op parallelism
+(e.g., pipeline parallelism [7]), and employs a scheduler that
+orchestrates how forward and backward computations are
+executed in parallel across the cluster [11, 14, 15, 19].
+For parallel strategy planning, manual frameworks such
+as Megatron [8] require developers to manually configure
+parallel strategies, which demands deep expertise in the un-
+derlying infrastructure and parallelization techniques. This
+burden has motivated the development of automated plan-
+ners. For example, Alpa [37] uses a hierarchical planner to
+automatically apply intra- and inter-op parallelism for ho-
+mogeneous clusters. It linearizes the model’s computation
+graph into a topologically ordered operator sequence. The
+cluster is modeled as aDeviceMesh (𝑁 , 𝑀), with 𝑁 nodes and
+𝑀 devices per node. The planner proceeds in two steps. (i)
+Profiling: The operators are first clustered into 𝐿 layers to
+1We open-sourceHarpathttps://github.com/Lssyes/harp.
+Forward Computation Send/RecvActivationsSend/RecvGradientsBackward Computation warm-upsteadycool-down
+Figure 2.Classic 1F1B pipeline scheduler.
+shrink the inter-op search space. The framework then enu-
+merates all adjacent layer subsequence as candidate pipeline
+stages, and all possible submeshes (𝑛, 𝑚) sliced from the De-
+viceMesh (𝑁 , 𝑀). For each candidate stage–mesh pair, the
+planner determines the optimal intra-op parallel strategy and
+profiles its execution information, including compute cost
+and memory footprint. (ii) Searching: Based on the profiled
+results, the planner formulates the search for inter-op parallel
+strategies as an optimization problem that minimizes end-
+to-end latency while balancing compute cost across stages.
+The search algorithm compares the end-to-end latency for
+different combinations of stage–mesh pairs and selects the
+optimal one as the inter-op parallel strategy.
+For pipeline scheduling, it accelerates inter-op parallelism
+by splitting a batch into multiple microbatches that are ex-
+ecuted in a pipelined manner [7, 14, 15]. Specifically, each
+microbatch completes its forward and backward passes by
+traversing all pipeline stages. Once stage 𝑖 finishes the for-
+ward computation, its output activations are sent to stage
+𝑖+1; after stage 𝑖+1completes the backward computation,
+the resulting gradients are propagated back to stage 𝑖. The
+pipeline scheduler determines the timing and ordering of
+forward and backward computations across all stages. As
+shown in Figure 2, the classic 1F1B scheduler [14, 15] pro-
+ceeds in three phases: (i) During thewarm-upphase, stage 𝑖
+launches (#stage−𝑖+ 1) forward microbatches (with# stage
+denoting the total number of stages); (ii) in thesteadyphase,
+each stage alternates between forward and backward passes
+in a one-forward–one-backward (1F1B) pattern; (iii) in the
+cool-downphase, the remaining backward passes are drained.
+2.2 Load Imbalance of Existing Parallel Strategy
+Planning on Heterogeneous Device
+Planners designed for homogeneous clusters cannot adapt in
+heterogeneous settings, as they assume identical devices and
+assign equal workloads, leading to severe load imbalance
+and low utilization [26, 31].
+2.2.1 Limited Search Space Incurs Load Imbalance.Re-
+cent work [10, 26, 29, 31, 34] has begun to address load imbal-
+ance in heterogeneous clusters by introducing heterogeneity-
+aware parallelization strategies across both inter-op and
+intra-op parallelism. For instance, Poplar allocates different
+minibatch sizes to GPUs according to their compute capa-
+bilities and memory capacities to balance workloads in data
+parallelism [36]. Metis further extends heterogeneous-aware
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Antian Liang et al.
+planning by exploring parallel strategy search across both
+inter-op and intra-op parallelism [26]. HexiScale advances
+this direction by enabling asymmetric tensor sharding across
+mixed GPU types, allowing different devices to process un-
+even tensor partitions [31]. However, intra-op parallelism
+requires collective communication across all participating
+devices [10, 24, 30]. In many real-world heterogeneous clus-
+ters, cross-cluster communication is limited to slow Ethernet
+or even WAN links. Such slow networks significantly slow
+down collective communication. As reported in the exper-
+iments of Yan et al.[31], when the inter-cluster bandwidth
+is limited to 5 Gbps, training LLaMA-2 70B with Metis and
+HexiScale achieves only 17.1% and 27.2% MFU, respectively.
+Another approach confines intra-op parallelism to homo-
+geneous meshes and introduces heterogeneity only at the
+inter-op level [23, 33]. This avoids cross-cluster collective
+communication over slow links, but restricts the search space
+of candidate meshes. At the same time, inter-op strategy
+planning is usually performed at a coarse layer granular-
+ity to avoid high profiling and searching overhead, which
+limits the search space of candidate stages [26, 31, 37]. To-
+gether, these two restrictions yield a much smaller search
+space of candidate stage–mesh pairs, making it difficult to
+balance compute costs across stages. For example, under this
+restricted search space, experiments withPipeParon ResNet-
+50 using a (4 × 2) heterogeneous GPU cluster showed that
+the best strategy left the longest stage with 1.5× the compute
+cost of the shortest [33]. While planning at finer layer gran-
+ularity can make a more balanced parallel strategy, however,
+profiling scales as∼𝑂(𝐿 2) and search as∼𝑂(𝐿 5). According
+to Alpa’s experiments [37], even on homogeneous clusters,
+generating a parallel strategy with # 𝐿= 8layers for GPT-
+39B already takes about an hour [37]. We evaluate planning
+overhead at finer granularity(e.g., #𝐿= 146), and it increases
+dramatically, which can take more than 5 days, even erasing
+the training-time saved by a more balanced parallel strategy.
+2.2.2 Case Study.We conduct a case study to examine
+how different layer granularities in inter-op parallelism affect
+load balance, under the constraint that intra-op parallelism
+is restricted to homogeneous meshes.
+We train a GPT model on a heterogeneous cluster con-
+sisting of two meshes: 𝐷𝑒𝑣𝑖𝑐𝑒𝑀𝑒𝑠ℎ 𝐴100 (2, 2) with 2×2 A100
+GPUs, and𝐷𝑒𝑣𝑖𝑐𝑒𝑀𝑒𝑠ℎ 𝑉100 (1,2)with 1×2 V100 GPUs. The
+A100 nodes are connected by a 200 Gbps InfiniBand network,
+while cross-cluster communication is limited to a 5 Gbps
+Ethernet link. We use an off-the-shelf operator clustering
+tool[12] to group the layer sequence into 8 (same with Alpa)
+and 128 layers, respectively, with each layer having approx-
+imately equal workload. We explore the inter-op parallel
+strategies in this constrained search space and summarize
+the optimal result in Table 1.
+As shown in Figure 3(a), inter-op parallel strategy plan-
+ning at a coarse layer granularity (#𝐿= 8) leads to severe load
+Forward Computation Send/RecvActivationsSend/RecvGradientsBackward Computation 
+(a) Apply inter-op parallel strategy planning at a coarse layer granularity(#L=8)𝑡
+(1)𝟏.𝟔𝟓𝒕  Load Imbalance
+(2)
+Communication 
+stalls 
+computation
+causes
+bubble
+1.1𝑡
+1.13𝑡
+𝑡
+1.1𝑡
+Launch 5
+Launch 3
+Launch 1
+Launch 5
+Launch 2
+Launch 1
+(b) Apply inter-op parallel strategy planning at a finer layer granularity(#L=128)
+(c) Overlap inter-stage communication by the Eager-1F1B scheduling strategy 
+(d) Overlap inter-stage communication by a tailored scheduling strategy
+Figure 3.Pipeline timeline of case studies.
+Table 1.Inter-op parallel strategies for the case study. Nota-
+tion: 𝑚𝑒𝑠ℎ𝑉100 (1, 2) denotes a homogeneous submesh with
+(1 × 2)V100 GPUs; the [16.8%] indicates this submesh’s share
+of the cluster’s peak FLOP/s.
+#L Stage Submesh Layers Layer% Cost
+1 𝑚𝑒𝑠ℎ𝑉100 (1,2)[16.8%] 1,2 25.0%1.65𝑡
+8 2 𝑚𝑒𝑠ℎ𝐴100 (1,2)[41.6%] 3,4,5 37.5%𝑡
+3 𝑚𝑒𝑠ℎ𝐴100 (1,2)[41.6%] 6,7,8 37.5%𝑡
+1 𝑚𝑒𝑠ℎ𝑉100 (1,2)[16.8%] 1–22 17.2%1.13𝑡
+128 2 𝑚𝑒𝑠ℎ𝐴100 (1,2)[41.6%] 23–76 41.4%1.10𝑡
+3 𝑚𝑒𝑠ℎ𝐴100 (1,2)[41.6%] 76–128 41.4%1.10𝑡
+imbalance. Layer 1–2 are mapped to stage 1 running on 2×
+V100 GPUs, where only 16.8% of the total compute capacity
+is responsible for 25% of the workload. Using the compute
+cost of a forward microbatch in stages 2 and 3 as a refer-
+ence 𝑡, stage 1 requires1 .65𝑡 to complete its computation.
+This imbalance arises because the restricted search space
+cannot adequately match workloads to the heterogeneous
+compute capabilities. In contrast, Figure 3(b) shows planning
+at a finer granularity (#𝐿= 128). Here, stage 1 is assigned
+less workload, while stages 2 and 3 are assigned more, lead-
+ing to a computation graph partitioning that more closely
+matches each mesh’s compute capacity. This fine-grained
+plan achieves improved load balance and higher throughput.
+When 𝐵= 128microbatches, assuming full inter-stage com-
+munication overlap, the fine-grained plan achieves a 40.1%
+throughput improvement over the coarse-grained plan.
+
+HARP: Orchestrating Automated Parallel Training on Heterogeneous GPU Clusters EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+𝑠𝑢𝑏𝐶𝑙𝑢𝑠𝑡𝑒𝑟	𝐴
+𝑁×
+𝑂𝑝𝑒𝑟𝑎𝑡𝑜𝑟	𝑆𝑒𝑞𝑢𝑒𝑛𝑐𝑒(	𝑶𝟏,…,𝑶𝑲	)
+···RepeatModule
+𝐿𝑎𝑦𝑒𝑟	𝑆𝑒𝑞𝑢𝑒𝑛𝑐𝑒(	𝒍𝟏,…,𝒍𝑳	)
+𝒔𝒕𝒂𝒈𝒆(	𝒍𝒑,…,𝒍𝒒	)Mark for Pruning𝒔𝒕𝒂𝒈𝒆(	𝒍𝒑,…,𝒍𝒒	)𝒔𝒕𝒂𝒈𝒆(	𝒍𝒑,…,𝒍𝒒	)𝒔𝒕𝒂𝒈𝒆(	𝒍𝒑𝟏,…,𝒍𝒒𝟏	) 𝒔𝒕𝒂𝒈𝒆(	𝒍𝒑,…,𝒍𝒒	)
+Compute/Communication cost:        𝑡$%&'(&),𝑡*(+,'(&%),𝑡+%--Memory Information:         𝑚𝑒𝑚./0/12320,𝑚𝑒𝑚(+456(45%7
+Fine-GrainedLayerConstruction
+Zero-RedundantProfiling
+Fine-Grained Inter-OPSearching Heterogeneous-awareScheduling
+𝐻𝑒𝑡𝑒𝑟𝑜𝑔𝑒𝑛𝑒𝑜𝑢𝑠𝐶𝑙𝑢𝑠𝑡𝑒𝑟𝑠𝑢𝑏𝐶𝑙𝑢𝑠𝑡𝑒𝑟	𝑏
+EnumerateAdjacentLayers
+Enumeratesubmeshes
+𝐶𝑎𝑛𝑑𝑖𝑑𝑎𝑡𝑒	𝑆𝑡𝑎𝑔𝑒−𝑀𝑒𝑠ℎ	𝑃𝑎𝑖𝑟𝑠 𝑆cℎ𝑒𝑑𝑢𝑙𝑖𝑛𝑔	𝑆𝑡𝑟𝑎𝑡𝑒𝑔𝑦	
+𝑃𝑎𝑟𝑎𝑙𝑙𝑒𝑙	S𝑡𝑟𝑎𝑡𝑒𝑔𝑦𝒔𝒕𝒂𝒈𝒆(	𝒍𝒑,…,𝒍𝒒	)
+Compute/Communication Cost:        𝑡$%&'(&),𝑡*(+,'(&%),𝑡+%--Memory Information:         𝑚𝑒𝑚./0/12320,𝑚𝑒𝑚(+456(45%7
+𝐸𝑥𝑒𝑐𝑢𝑡𝑖𝑜𝑛	𝐼𝑛𝑓𝑜𝑟𝑚𝑎𝑡𝑖𝑜𝑛	
+§ 5.1
+§ 5.1 
+§ 5.2 § 4
+𝑠𝑡𝑎𝑔𝑒(	𝑙8,…,𝑙(	)𝑠𝑡𝑎𝑔𝑒(	𝑙(98,…,𝑙*	)𝑠𝑡𝑎𝑔𝑒(	𝑙*98,…,𝑙+	)𝑠𝑡𝑎𝑔𝑒(	𝑙+98,…,𝑙:	)
+𝐎𝐔𝐓𝐏𝐔𝐓Distributed	Executable
+𝐈𝐍𝐏𝐔𝐓
+Figure 4.Overview ofHarpworkflow.
+2.3 Limited Latency Hiding of Pipeline Schedulers
+on Heterogeneous Networks
+In the previous case study, we observed that communication
+stalls are another significant source of performance degra-
+dation, as the classic 1F1B scheduler enforces strict data
+dependencies, often forcing computation to wait for slow
+inter-stage communication, which creates pipeline bubbles
+during the steady phase.
+2.3.1 Overlap-friendly Scheduling Strategy.Communi-
+cation stalls in the steady phase can be mitigated by overlap-
+ping communication with computation. For example,Eager-
+1F1B[ 38], a variant of the classic 1F1B scheduler, launches
+2 × (#stage−𝑖) + 1forward microbatches during warm-up at
+stage 𝑖. Concretely, this means that stage𝑖 launches two more
+forward microbatches than stage 𝑖+1, thereby creating more
+opportunities to hide communication latency. However, it ap-
+plies a fixed scheduling strategy, where each stage launches
+a static number of extra forward microbatches, which is
+less effective under heterogeneous networks. Specifically:
+(i) even when inter-stage communication latency is small
+and requires no hiding, the scheduler still launches two addi-
+tional forward microbatches. For large-scale models with 16
+or more stages, this behavior nearly doubles the activation
+memory compared to the classic 1F1B; and (ii) its ability to
+hide communication is fundamentally capped at 50% of the
+theoretical upper bound. Let 𝑡𝑓 and 𝑡𝑏 denote the forward
+and backward compute cost of a stage. With Eager-1F1B,
+only inter-stage communication whose cost does not exceed
+(𝑡 𝑓 +𝑡𝑏)/2can be fully overlapped, which represents 50% of
+the theoretical upper bound.
+2.3.2 Case Study.We conduct a case study to illustrate
+why existing overlap-friendly schedulers perform subopti-
+mally on heterogeneous slow networks and to motivate our
+tailored scheduling strategy. The setup uses the same model,
+cluster, and parallel strategy as in Figure 3(b), but applies
+different pipeline scheduling strategies.
+As shown in Figure 3(c), Eager-1F1B launches {5, 3, 1} for-
+ward microbatches at stages 1–3. In this strategy, stage 2
+launches two more microbatches than stage 3, even though
+the two are connected via InfiniBand and incur negligible
+communication latency. Overlapping such fast communi-
+cation is unnecessary and only wastes memory. Similarly,
+stage 1 launches two more microbatches than stage 2, which
+is still insufficient to fully hide the communication latency
+between them. Such delays over slow interconnects are fre-
+quently encountered in heterogeneous environments[27, 32].
+To further eliminate the steady-phase bubbles observed in
+Fig. 3(c), we manually configure a tailored scheduling strat-
+egy, illustrated in Fig. 3(d). Compared to Eager-1F1B, this
+strategy launches {5, 2, 1} forward microbatches at stages
+1–3, respectively. It avoids redundant launches between
+stages 2 and 3 which are connected by fast link, while increas-
+ing the communication-hiding capacity between stages 1
+and 2 where communication cost range from (𝑡 𝑓 +𝑡𝑏)/2to
+(𝑡 𝑓 +𝑡𝐵). In this way, additional launches occur only when
+necessary. For large-scale models with 16 or more stages on
+heterogeneous networks, this strategy significantly reduces
+activation memory consumption compared to Eager-1F1B,
+while achieving greater communication overlap.
+3 Overview
+To address these challenges, we proposeHarp, a system
+that automates parallel training of deep learning models on
+heterogeneous GPU clusters. Specifically, to address load
+imbalance,Harpapply inter-op parallelism by partition-
+ing the computation graph on fine-grained layers and map
+them onto a heterogeneous cluster, while retaining standard
+intra-op parallelism within homogeneous clusters. This de-
+sign avoids heavy collective communication overheads that
+would otherwise occur on cross-cluster links. To resolve the
+trade-off between load imbalance (caused by coarse layer
+granularity) and inter-op parallel strategy planning overhead
+(caused by fine layer granularity),Harpiteratively scans
+the computation graph, heuristically identifies repeated and
+non-repeated modules, and clusters operators within each
+module into layers, concatenating to a layer sequence that
+preserves the repeated structural patterns of the original
+graph. These structural layers generate multiple identical
+candidate stage–mesh pairs, which is exploited by our pro-
+filer to perform efficient pruning, achieving both fine layer
+granularity and low profiling overhead. Based on the profil-
+ing results, we formulate inter-op parallel strategy searching
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Antian Liang et al.
+as an optimization problem and design a DP algorithm to de-
+rive balanced parallel strategies across stages for the hetero-
+geneous cluster. Furthermore, we incorporate pruning and
+system-level optimizations to alleviate the search overhead
+on such fine-grained layers. In addition, to mitigate commu-
+nication stalls in heterogeneous networks, we formulate the
+communication–latency hiding problem in pipeline schedul-
+ing as an optimization problem which resolves the number
+of forward microbatches to launch during warm-up for each
+stage. Building on this formulation, we model the end-to-end
+latency using a DAG abstraction and adaptively derive an
+optimal scheduling strategy that maximizes latency hiding
+while incurring only minimal additional memory overhead.
+To achieve these, as shown in Figure 4,Harptakes a topo-
+logically ordered operator sequence and a heterogeneous
+cluster as input. It first performsfine-grained layer construc-
+tion(§5.1) on the operator sequence and output structural
+layers. Next,Harpslices the heterogeneous cluster into sub-
+meshes and enumerates all adjacent layer subsequences as
+candidate stages. Since many of these stage candidates are
+structurally identical,Harpprunes the redundant stages and
+performszero-redundant profiling(§5.1) to collect execution
+information for each unique stage–mesh pair, including com-
+pute cost, communication cost, and memory footprint. Based
+on these, we performfine-grained inter-op searching(§5.2)
+to generate parallel strategies efficiently, applying several
+system-level optimizations including sparsity indexing, bidi-
+rectional pruning, and batched parallel search to systemati-
+cally accelerate strategy generation. The H-1F1B scheduler
+then generates aheterogeneity-aware scheduling(§4) strategy
+that based on network characteristics to maximize compu-
+tation–communication overlap on slow links. Finally, the
+combined scheduling and parallel strategies are compiled
+into a distributed executable for model training.
+4 Heterogeneity-aware 1F1B Scheduler
+In this section, we first introduce the design of the H-1F1B
+scheduler, as inter-op parallel strategy planning depends on
+the memory constraints and end-to-end cost model imposed
+by the pipeline scheduler.
+4.1 Design of H-1F1B
+Unlike 1F1B [14] and Eager-1F1B [38], which launch a fixed
+number of forward microbatches at each stage during warm-
+up, H-1F1B adopts a tailored strategy that adjusts the launch
+count based on inter-stage communication costs. Specifi-
+cally, proceeding in descending stage order from𝑆 to 1, each
+stage 𝑖 launches one more forward microbatch than stage
+𝑖+1. When the communication cost between stage 𝑖 and
+stage 𝑖+1is higher, stage 𝑖 can launch additional forward mi-
+crobatches to better overlap communication. The intuition
+is that launching more forward microbatches enlarges the
+temporal gap between the forward and backward passes of
+the same microbatch in the steady phase, creating more slack
+to hide communication latency. For example, as shown in
+Figure 5(a,b), although both cases incur the same compute
+and communication cost per stage, launching four forward
+microbatches creates a larger gap than three, thereby en-
+abling more inter-stage communication to be overlapped.
+Thus, larger communication costs are compensated by pro-
+portionally larger launch counts. Let𝑁𝑖 denote the number of
+forward microbatches launched by stage 𝑖 during warm-up.
+When deployed in a heterogeneous cluster, H-1F1B adap-
+tively derives 𝑁𝑖 as follows and the derived 𝑁𝑖 can achieve
+the theoretical upper bound in hiding the network latency,
+which will be formally proved in § 4.2.
+Considering a pipeline with 𝑆 stages under a given paral-
+lel strategy. Let 𝑡𝑖 denote the per-microbatch computation
+cost (forward plus backward) of stage 𝑖, and let 𝑐𝑖 denote the
+per-microbatch communication cost of transferring activa-
+tions or gradients between stage𝑖 and stage𝑖+1(with 𝑐𝑆 = 0).
+Define 𝑡max =max 𝑖∈ {1,...,𝑆} 𝑡𝑖 as the maximum per-stage com-
+putation cost. We assume 𝑐𝑖 ≤𝑡 max for all 𝑖; otherwise, full
+communication–computation overlap would be impossible.
+The last stage always launches a single microbatch (𝑁𝑆 = 1).
+For all𝑖∈ {1, . . . , 𝑆−1}, we define
+𝑁𝑖 =1+
+𝑆−1∑︁
+𝑘=𝑖
+𝛿𝑘,(1)
+where 𝛿𝑖 denotes the number of additional forward micro-
+batches launched by stage𝑖relative to stage𝑖+1. The value
+of𝛿 𝑖 is determined by the ratio of𝑐 𝑖 to𝑡 max:
+𝛿𝑖 =
+ 
+
+1,0<𝑐 𝑖 ≤𝜀·𝑡 max,
+2, 𝜀·𝑡 max <𝑐 𝑖 ≤𝑡 max/2,
+3, 𝑡 max/2<𝑐 𝑖 ≤𝑡 max
+(2)
+where𝜀is a small positive constant.
+4.2 Proof of Effectiveness and Generality
+We formally prove that H-1F1B achieves the optimal com-
+munication–computation overlap, starting with a formal
+representation of pipeline execution.
+4.2.1 DAG Formulation.We abstract the execution of
+1F1B-style pipelines as a DAG, defined as follows.
+Nodes.As shown in Figure 5, for each microbatch𝑖 at stage 𝑠,
+the DAG includes four types of nodes:𝑭𝒊,𝒔 (forward compute),
+𝑩𝒊,𝒔 (backward compute), 𝑪 𝑭
+𝒊,𝒔 (forward communication from
+stage 𝑠 to 𝑠+1), and 𝑪 𝑩
+𝒊,𝒔 (backward communication from
+stage 𝑠+1to 𝑠). We also define asink nodethat connects to
+all terminal nodes via zero-weight edges, ensuring the DAG
+is fully connected.
+Edges.The DAG includes three categories of edges. i) 𝑬comp:
+enforce sequential execution of computations within the
+same stage; ii) 𝑬comm: enforce sequential transmissions in
+
+HARP: Orchestrating Automated Parallel Training on Heterogeneous GPU Clusters EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+K-Block(𝐹!→𝐹!"#)
+𝐹!,%𝐵!,%𝐶!,%&𝐶!,%'
+(2) Round-trip Path 
+𝑬𝒄𝒐𝒎𝒑
+𝑬𝒅𝒆𝒑𝑬𝒄𝒐𝒎𝒎(a)
+(b)
+Warmup 𝒔𝒕𝒂𝒈𝒆	𝟑 to 𝑺  
+(c)
+(1) Local Path 
+Figure 5.DAG representation of the pipeline execution. (a)
+Two-stage homogeneous case where the local path dom-
+inates 𝐾-block latency. (b) Two-stage homogeneous case
+where the round-trip path dominates 𝐾-block latency. (c) 𝑆-
+stage homogeneous case, reduced to an equivalent two-stage
+subgraph by pruning nodes & edges unrelated to stages 1–2.
+the same direction over a link (assuming full-duplex intercon-
+nects); iii) 𝑬dep: capture the ordering between computation
+and communication within each microbatch.
+Durations.Each edge (𝑢→𝑣) is weighted by the execu-
+tion cost of node 𝑢, enforcing the standard finish-to-start
+precedence constraint:
+𝑠(𝑣) −𝑠(𝑢) ≥𝑑(𝑢),(3)
+where 𝑠(𝑢) is the start time of node 𝑢 and 𝑑(𝑢) its execution
+cost2. We initialize the schedule with𝑠(𝐹 1,1)=0.
+4.2.2 Two-stage Balanced Pipeline Case (𝑆=2).We be-
+gin the proof with the base case of a two-stage pipeline
+where both stages have identical per-microbatch compute
+costs. The argument will then be extended to pipelines with
+𝑆 stages via mathematical induction, and finally generalized
+to uneven per-stage compute costs.
+Let the compute costs of stage 𝑠∈ { 1, 2} be 𝑑(𝐹 𝑖,𝑠 )=𝑓
+and 𝑑(𝐵 𝑖,𝑠 )=𝑏 , with symmetric communication such that
+𝑑(𝐶 𝐹
+𝑖,1)=𝑑(𝐶 𝐵
+𝑖,1)=𝑐 . During warm-up, stage 1 launches
+𝐾= 1 +𝛿 1 forward microbatches, while stage 2 launches
+only one. The steady phase dominates the overall latency
+of a 1F1B-style pipeline, with its duration being at least
+(𝐵−𝐾) (𝑓+𝑏) . The minimum value is attained when all
+inter-stage communications are fully overlapped with com-
+putation, i.e., when no pipeline bubbles remain in the steady
+phase. This lower bound also determines the theoretical up-
+per bound of communication cost that can be hidden by
+overlap. We therefore restrict our analysis to
+0≤𝑐≤𝑓+𝑏,(4)
+2If activation recomputation is used, the overhead is included in the corre-
+sponding backward compute node.
+since full communication–computation overlap is impossi-
+ble when outside this range. Given this condition, the key
+question becomes:what is the minimum 𝐾 that minimizes
+the steady-phase latency?To answer this, we first derive an
+expression for the steady-phase latency as a function of 𝐾.
+Specifically, we begin by analyzing the temporal distance
+between𝐹 𝑖,1 and𝐵 𝑖,1 of the same microbatch.
+Lemma 1: Precedence Bound within a Microbatch.For
+any microbatch𝑖at stage 1 in the steady phase,
+𝑠(𝐵 𝑖,1)=𝑠(𝐹 𝑖,1) +max
+
+𝐾·𝑓+ (𝐾−1)𝑏,2𝑓+𝑏+2𝑐
+	
+.(5)
+Proof.Between 𝐹𝑖,1 and 𝐵𝑖,1, there are two possible paths,
+shown in Fig. 5(a).(1) Local path.With 𝐾 forward micro-
+batches launched in warm-up, stage 1 accumulates a backlog
+of 𝐾 forward and (𝐾− 1) backward computations ahead of
+𝐵𝑖,1 in the steady phase. Serializing these nodes gives a path
+length of 𝐾 𝑓+ (𝐾− 1)𝑏.(2) Round-trip path.To obtain
+the gradient required by 𝐵𝑖,1, microbatch 𝑖 must traverse the
+path 𝐹𝑖,1 →𝐶 𝐹
+𝑖,1 →𝐹 𝑖,2 →𝐵 𝑖,2 →𝐶 𝐵
+𝑖,1, whose total length is
+2𝑓+𝑏+ 2𝑐. Since every path from 𝐹𝑖,1 to 𝐵𝑖,1 must satisfy
+the precedence constraint in Eq. (3), we obtain
+𝑠(𝐵 𝑖,1) ≥𝑠(𝐹 𝑖,1) +max
+
+𝐾·𝑓+ (𝐾−1)𝑏,2𝑓+𝑏+2𝑐
+	
+.(6)
+Under an efficient pipeline execution, any computation or
+communication node is scheduled to start immediately upon
+the completion of all its predecessor nodes to avoid unnec-
+essary idle time. Consequently, the start time 𝑠(𝐵 𝑖,1) must
+attain the lower bound specified in Eq. (6). This completes
+the proof of Lemma 1.
+Lemma 2: 𝐾-Block.In the steady phase, we define a𝐾-block
+on stage 1 as the execution segment that begins at 𝐹𝑖,1 and
+ends at𝐹 𝑖+𝐾,1 . The start times of these nodes satisfy
+𝑠(𝐹 𝑖+𝐾,1 )=𝑠(𝐹 𝑖,1) +max{𝐾(𝑓+𝑏),2(𝑓+𝑏+𝑐) }.(7)
+Proof.On stage 1, 𝐹𝑖+𝐾,1 can only begin after 𝐵𝑖,1 finishes,
+so 𝑠(𝐹 𝑖+𝐾,1 ) −𝑠(𝐵 𝑖,1)=𝑏 . Substituting the bound on 𝑠(𝐵 𝑖,1)
+from Eq. (5) gives Eq. (7). Thus, Lemma 2 holds.
+End-to-End Latency Analysis.For 𝐵 microbatches, the
+steady phase can be partitioned into ⌊(𝐵−𝐾)/𝐾⌋ disjoint
+𝐾-blocks, each of duration
+Λ𝐾 =𝑠(𝐹 𝑖+𝐾,1 ) −𝑠(𝐹 𝑖,1)=max{𝐾(𝑓+𝑏),2(𝑓+𝑏+𝑐)}.(8)
+Hence, when 𝐵 is sufficiently large, the end-to-end latency
+is approximated by
+𝑇(𝐾) ≈ 𝐵
+𝐾 ·Λ𝐾 +𝑂(1) ≈𝐵·max
+n
+𝑓+𝑏, 2(𝑓+𝑏+𝑐)
+𝐾
+o
+,(9)
+where𝑂(1)denotes lower-order overhead.
+To minimize 𝑇(𝐾) , 𝐾 must be large enough so that2 (𝑓+
+𝑏+𝑐)/𝐾≤𝑓+𝑏 . Equivalently, the required number of extra
+forward launches can be expressed as
+𝛿1 =𝐾−1=
+l
+1+ 2𝑐
+𝑓+𝑏
+m
+.(10)
+Theoretically, achieving a strictly bubble-free steady phase
+requires 𝛿𝑖 =⌈ 1 + 2𝑐𝑖 /𝑡max⌉ ≥ 2for any 𝑐𝑖 > 0, as formally
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Antian Liang et al.
+proved in Eq.(10). However, to prevent excessive memory in-
+flation when communication overhead is marginal, H-1F1B
+introduces a tolerance threshold 𝜀 and adopts a practical
+scheduling strategy as defined in Eq. (2). This strategy bal-
+ances the communication-computation overlap with activa-
+tion memory constraints in heterogeneous environments.
+4.2.3 S-stage Balanced Pipeline Case.We now extend
+the result to a pipeline with 𝑆 stages via mathematical induc-
+tion. Assume that for a pipeline with (𝑆−1) stages, the extra
+forward launches𝛿 𝑖 at stage𝑖follow the H-1F1B rule:
+𝛿𝑖 =𝑁 𝑖 −𝑁 𝑖+1 =
+l
+1+ 2𝑐𝑖
+𝑓+𝑏
+m
+,∀𝑖∈ {1, . . . , 𝑆−1},(11)
+which guarantees minimum steady-phase latency and
+bubble-free execution. Now consider a pipeline with𝑆 stages,
+where stages2through 𝑆 are scheduled according to the
+(𝑆−1)-stage case, leaving only stage 1. The remaining ques-
+tion is:what is the minimum 𝛿1 achieves the same guarantee?
+The key observation is that the start times of stage 3
+through stage 𝑆 are determined recursively by the start time
+of stage 2. Thus, as long as the relative start times of stage 2
+nodes (with respect to 𝐹1,2) remain unchanged, the sched-
+ules of all later stages are also unaffected. As illustrated in
+Fig.5(c), this allows us to prune all nodes and edges unre-
+lated to stages 1 and 2, reducing the analysis to an equivalent
+two-stage subgraph.
+In this reduced setting, the steady-phase latency can be
+analytically formulated as a function of the launch count
+𝑁1. While the underlying logic parallels the two-stage case
+discussed in §4.2.2, the formulation involves a more complex
+generalization of dependency paths across all stages. The
+detailed derivation is provided in Appendix B. By optimizing
+this formulation, we find that minimizing the end-to-end
+latency requires 𝑁1 to satisfy the condition in Eq. (11). Thus,
+by induction, the H-1F1B scheduler achieves the theoretical
+minimum steady-phase latency and guarantees bubble-free
+execution for pipelines with an arbitrary number of stages.
+4.2.4 S-stage Imbalanced Pipeline Case.To extend our
+analysis to imbalanced pipelines with varying per-stage com-
+putation costs, we conceptually "stretch" the computation
+time of all faster stages to match that of the bottleneck stage
+(𝑡max). Through this reduction, an imbalanced pipeline is
+transformed into an balanced one, allowing the theoretical
+conclusions derived in the previous sections to be directly ap-
+plied. Furthermore, since our fine-grained inter-op planner
+is designed to generate partitions with near-uniform com-
+putational costs, the deviation between individual stages
+and 𝑡max is inherently minimal. Consequently, the analyti-
+cal overhead introduced by this conservative approximation
+remains negligible. This ensures that the H-1F1B scheduler
+remains both effective and robust in practical heterogeneous
+environments without introducing significant performance
+discrepancies.
+5 Fine-grained Heterogeneous Inter-op
+Parallel Strategy Planner
+5.1 Zero-Redundant Profiler
+Before planning inter-op parallel strategies, the topologically
+ordered operator sequence is typically clustered into coarse-
+grained layers to reduce the profiling and search overhead.
+As illustrated in Figure 6(a), existing methods simply clus-
+ter operators by compute cost, aiming to balance workload
+across layers [26, 37]. However, this discards the model’s
+structural information, which limits opportunities for prun-
+ing during profiling. Consequently, planners are restricted
+to coarse-layer granularity to keep profiling time practical.
+To address this limitation, we propose the Zero-Redundant
+Profiler. First, it constructs a fine-grained layer sequence
+while preserving structural information from the model. As
+illustrated in Figure 6(b), this is done by partitioning the
+operator sequence intorepeated modulesandnon-repeated
+modulesthrough an iterative procedure: we initially treat the
+entire operator sequence as a single non-repeated module,
+and then repeatedly perform the following steps:(i)among
+all current non-repeated modules, identify the most frequent
+contiguous sub-sequence that contains at least 𝑧 compute-
+intensive operators (e.g., MatMul or Convolution), where 𝑧
+is a hyperparameter that controls the granularity of layer
+construction.(ii)if such a sub-sequence exists, designate it
+as a repeated module and continue with step (i); otherwise,
+terminate. For each module, we independently cluster its
+operators using existing algorithms [37], and then concate-
+nate the results across modules to form a fine-grained layer
+sequence.
+Next, once the layers are constructed, the profiler enumer-
+ates all candidate stage–mesh pairs and applies two forms
+of pruning. First, infeasible candidates are removed, such
+as those that would trigger out-of-memory (OOM) errors
+or whose workloads are severely imbalanced relative to the
+compute capacity of the submesh. Second, candidates dupli-
+cated across repeated modules are marked and pointed to
+their counterparts (e.g., in Figure 6(b), a candidate stage in
+repeated module 2 is pointed to its equivalent in repeated
+module 1). After pruning, we apply an off-the-shelf intra-op
+planner[30, 37] to determine the intra-op parallel strategy for
+each remaining pair, since intra-op parallelism is confined
+to homogeneous meshes. We then profile these candidates
+to obtain execution information, such as compute and com-
+munication costs, and memory footprints, which are stored
+for subsequent inter-op parallel strategy search.
+5.2 Heterogeneous Inter-op Parallel Strategy
+Searching Algorithm
+We now present an algorithm for searching inter-op parallel
+strategies to minimize end-to-end training latency on hetero-
+geneous clusters connected by slow interconnects. We first
+model the end-to-end latency of pipeline training under the
+
+HARP: Orchestrating Automated Parallel Training on Heterogeneous GPU Clusters EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+Figure 6.(a) Behaviour of layer construction in Alpa. (b)
+Behaviour of layer construction in Zero-Redundant Profiler.
+H-1F1B scheduler, and then formulate the strategy search
+as a DP problem to minimize this latency. To make fine-
+grained layer-level search tractable, we further apply several
+system-level optimizations, including aggressive pruning
+and parallelization.
+5.2.1 Execution Order of the Subclusters.To handle a
+heterogeneous cluster consisting of𝐾 homogeneous subclus-
+ters {DeviceMesh1, . . . ,DeviceMesh 𝐾 }, we employ a heuris-
+tic to determine their sequential execution order. Specifically,
+for the forward pass, we prioritize placing subclusters with
+high memory-to-compute ratios at earlier stages. This place-
+ment strategy effectively manages the pressure of buffering
+microbatches, as earlier stages in the 1F1B-style scheduler
+typically store more intermediate activations.
+5.2.2 Cost Model.Assume the computational graph is
+constructed to a layer sequence (𝑙1, 𝑙2, . . . , 𝑙𝐿). We partition
+this sequence into 𝑆 stages (𝑠1, 𝑠2, . . . , 𝑠𝑆 ), where each stage
+𝑠𝑖 is a contiguous subsequence (𝑙𝑞, . . . , 𝑙𝑝 ). Each stage 𝑠𝑖
+is then mapped to a submesh Mesh𝑘 (𝑛𝑖, 𝑚𝑖 ) sliced from
+DeviceMesh𝑘. Following the rationale in Alpa [37], the size
+of a submesh is constrained to either (1, 1),( 1, 2), . . . ,( 1, 2𝑝 ),
+or (2, 𝑀𝑘 ), . . . ,(𝑁 𝑘, 𝑀𝑘 ). Let 𝑡𝑖 =𝑡(𝑠 𝑖,Mesh 𝑘 (𝑛𝑖, 𝑚𝑖 )) denote
+the compute cost of stage 𝑠𝑖 on its assigned submesh, and 𝑐𝑖
+denote the inter-stage communication cost between stages
+𝑖 and 𝑖+1. Under the H-1F1B scheduler, when 𝑐𝑖 ≤𝑡 max, the
+end-to-end latency𝑇 ∗ is modeled as:
+𝑇 ∗ =min
+strategies
+( 𝑆∑︁
+𝑖=1
+(𝑡𝑖 +2𝑐 𝑖 ) + (𝐵−1) ·max
+1≤𝑗≤𝑆
+𝑡 𝑗
+)
+,(12)
+where the first term captures the cost of a single microbatch
+(the total time for a forward and backward pass through
+all 𝑆 stages). Under the condition 𝑐𝑖 ≤𝑡 max, the H-1F1B
+scheduling strategy derived in § 4 ensures that the steady
+phase remains free of communication bubbles. Consequently,
+the second term accounts for the remaining (𝐵− 1) micro-
+batches, which are limited by the slowest stage with latency
+𝑡max =max 1≤𝑗≤𝑆 𝑡 𝑗. A strategy consists of a sequence of 𝑆
+contiguous stages and their corresponding submesh assign-
+ments.
+5.2.3 DP Formulation.To optimize Eq. (12), we design a
+DP search algorithm. The algorithm enumerates all feasible
+candidate stage–mesh pairs as a fixed 𝑡max and minimizes
+the first term in Eq. (12), Specifically, we define the DP state
+𝐹(𝑠, 𝑖, 𝑑 ; 𝑡max) as the minimum execution latency for parti-
+tioning the layer subsequence (𝑙𝑖, . . . , 𝑙𝐿) into 𝑠 stages using
+a cumulative total of 𝑑 GPUs across the ordered subclusters
+under a given fixed bottleneck constraint 𝑡max. To track state
+of subclusters, we define GPU offsets O=[𝑂 0, 𝑂1, . . . , 𝑂𝐾 ],
+where 𝑂0 = 0and 𝑂𝑘 = Í𝑘
+𝑗=1 𝑁 𝑗 ·𝑀 𝑗. For a dp state with
+𝑑 total GPUs, the active subcluster 𝑘 is uniquely identified
+such that𝑂 𝑘−1 <𝑑≤𝑂 𝑘. The DP transition is:
+𝐹(𝑠, 𝑖, 𝑑;𝑡 max)=(13)
+min
+𝑖≤𝑗≤𝐿
+𝑛·𝑚≤𝑑−𝑂 𝑘−1
+ 𝐹(𝑠−1, 𝑗+1, 𝑑−𝑛·𝑚);𝑡 max) +2𝐶(𝑗)
++𝑡((𝑙 𝑖, . . . , 𝑙𝑗 ),mesh 𝑘 (𝑛, 𝑚), 𝑁)
+
+,
+where 𝐶(𝑗) denotes the communication cost of transferring
+intermediate activations from layers (𝑙1, . . . , 𝑙𝑗 ) to the sub-
+sequent stage. Notably, 𝐶(𝑗) depends on both the data size
+and the interconnect bandwidth between the currently al-
+located Mesh𝑘 and the first mesh selected for the following
+stage. If 𝑑−𝑛·𝑚=𝑂 𝑘−1 , the current transition exhausts all
+remaining GPUs in subcluster 𝑘, meaning the next stage will
+reside in Mesh𝑘−1 . In this scenario, 𝐶(𝑗) is calculated using
+the inter-cluster bandwidth; otherwise, it is determined by
+the intra-cluster bandwidth within Mesh𝑘.
+Besides, in Eq. (13), 𝑡((𝑙 𝑖, . . . , 𝑙𝑗 ),mesh 𝑘 (𝑛, 𝑚), 𝑁) denotes
+the compute cost of executing the candidate stage (𝑙𝑖, . . . , 𝑙𝑗 )
+on mesh𝑘 (𝑛, 𝑚) with N launching counts during warmup. 𝑁
+is a symbolic placeholder of 𝑁(𝑠, 𝑖, 𝑑 ; 𝑡max) and denotes the
+warm-up launch count of the first stage in this 𝑠 stage deter-
+mined by the optimal substructure of 𝐹(𝑠, 𝑖, 𝑑 ; 𝑡max). Specifi-
+cally, 𝑁 is used to track the peak GPU memory consumption
+for each state, ensuring that the generated parallel strategies
+are feasible and do not trigger Out-of-Memory errors. It can
+be substituted with the following expression:
+𝑁(𝑠, 𝑖, 𝑑;𝑡 max)=(14)
+l
+2·𝐶(𝑗)
+𝑡max
+−𝜀
+m
++1+𝑁(𝑠−1, 𝑗+1, 𝑑−𝑛·𝑚;𝑡 max).
+For each substructure of 𝐹, the following constraints must
+hold: (i) 𝑡((𝑙 𝑖, . . . , 𝑙𝑗 ),mesh 𝑘 (𝑛, 𝑚), 𝑁) ≤𝑡 max, (ii) 𝐶(𝑗) ≤
+𝑡max (the H-1F1B communication constraint), and (iii) the
+H-1F1B memory constraint as followed:
+mem𝑝 +𝑁·mem 𝑎 ≤mem device,(15)
+where mem𝑝 denote the memory for model parameters and
+buffers, memdevice denote the total device memory, andmem𝑎
+denote the activation memory per microbatch.
+We initialize𝐹( 0, 𝐿+1, 0; 𝑡max)= 0and 𝑁( 0, 𝐿+1, 0; 𝑡max)=
+0, and the optimal total latency under a fixed𝑡 max is then
+𝑇(𝑡 max)=min
+𝑠
+n
+𝐹  𝑠,0, 𝑂 𝐾 ;𝑡 max
+o
++ (𝐵−1)𝑡 max.(16)
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Antian Liang et al.
+Complexity Analysis:Assume the heterogeneous cluster
+consists of 𝐶 homogeneous DeviceMeshes. Ignoring varia-
+tions in DeviceMesh sizes, the slicing step of our DP algo-
+rithm under a fixed 𝑡max requires 𝑂 𝐶𝐿 3𝑁 𝑀(𝑁+log𝑀) 
+time. The number of candidate 𝑡max values produced by the
+profiler is upper-bounded by 𝑂 𝐶𝐿(𝑁+log𝑀) . Since the
+profiling across different homogeneous DeviceMeshes can
+be parallelized, the effective complexity of this step is re-
+duced to 𝑂 (𝐿(𝑁+log𝑀) ). Thus, the overall complexity of
+the search algorithm is𝑂  𝐶𝐿 4𝑁 𝑀(𝑁+log𝑀) 2).
+5.2.4 Search Overhead Optimizations.Running the DP
+search at fine-grained layer granularity (e.g., 𝐿∼ 102) leads
+to a combinatorial explosion of the state space, requiring
+hundreds of hours to find an optimal strategy. To make the
+search tractable, we introduce three optimizations.(1) DP
+sparsity index.The theoretical state space of 𝐹 scales as
+𝑂(𝐿 2𝑁 𝐶𝑀𝐶 ). However, the Zero-Redundant Profiler prunes
+a large fraction of infeasible candidate stage-mesh pairs in
+advance. We exploit this by pre-computing a sparse index of
+feasible candidate stage-mesh pairs and restricting DP tran-
+sitions to this reduced set, thereby avoiding redundant states.
+(2) Bidirectional pruning of 𝑡max.Candidate 𝑡max values
+are first sorted and deduplicated from profiler outputs. We
+then locate the smallest feasible value 𝑡𝑆 via binary search
+and discard all smaller ones. From the solution at 𝑡𝑆 with la-
+tency 𝑇(𝑡 𝑆 ), we derive an upper bound 𝑡𝐸 =⌈𝑇(𝑡 𝑆 )/𝐵⌉ . Any
+𝑡max >𝑡 𝐸 is pruned, as larger values cannot further reduce la-
+tency.(3) Batched parallel evaluation.The remaining 𝑡max
+candidates are evaluated in parallel using Ray actors. Instead
+of launching one task per candidate—which causes imbal-
+ance and Just-in-time overhead—we batch candidates by
+grouping them according to the number of valid stage–mesh
+pairs activated. This balances the per-actor workload and
+amortizes warm-up costs.
+6 Evaluation
+We implementHarpon top of Alpa, extending it with 3,000+
+lines of Python and C++ code. Beyond extending Alpa’s com-
+piler with our planner and pipeline scheduler, we implement
+a heterogeneity-aware runtime on top of Ray actors [ 13],
+XLA [28], and NCCL [18], which adapts to diverse intercon-
+nects by automatically selecting the fastest available Net-
+work Interface Card (NIC) based on the network topology.
+Our evaluation is conducted on 3 heterogeneous settings:
+Heterogeneous Setting 1:A cluster comprising 64 GPUs,
+consisting of 4 nodes each equipped with 8×NVIDIA A100
+GPUs and 4 nodes each equipped with 8 ×NVIDIA V100e
+GPUs3. Detailed hardware specifications are summarized in
+Table 11.
+3To emulate V100e performance on A100 nodes, we throttle the GPU core
+frequency and cap the maximum memory capacity.
+Heterogeneous Setting 2:A cluster with 12 GPUs across
+two distinct configurations: 1 node with 8 ×V100 (16GB,
+NVLink), 2 node with 2×A100 (40GB, PCIe).
+Heterogeneous Setting 3:A cluster with 12 GPUs across
+three distinct configurations: 1 node with 8 ×V100 (16GB,
+NVLink), 1 node with 2 ×V100e (32GB, PCIe), and 1 node
+with 2×A100 (40GB, PCIe).
+For both settings, each GPU is allocated 8 CPU cores with
+8 GB of RAM per core. Intra-cluster communication within
+each homogeneous subcluster is performed via RDMA over
+Mellanox ConnectX-6 NICs, while inter-cluster communica-
+tion is conducted over a 10 Gbps Ethernet network.
+Models.We evaluateHarpon GPT models ranging from
+15B to 39B parameters and MoE models ranging from 7B
+to 10B scaling the hidden dimension with the number of
+available devices. The global batch size is fixed at 1024 and
+the sequence length at 1K.
+6.1 Comparison under Heterogeneous Clusters
+6.1.1 End-to-End Performance.
+GPT Model.We evaluate end-to-end training latency un-
+der eight heterogeneous configurations on setting 1 and
+three GPT model sizes (Figure 7), comparingHarpagainst
+three representative systems. All baselines are tuned with
+their best hyperparameter settings, and experiments are con-
+ducted with cross-cluster bandwidth fixed at 5 Gbps4. Note
+that Megatron and HexiScale leverage FlashAttention opti-
+mizations [3, 4], whereas Alpa andHarprely solely on JAX’s
+JIT compilation [5]. As a result,Harpis at a computational
+disadvantage in attention-intensive blocks. These attention
+optimizations, however, are orthogonal to the framework-
+level techniques studied in this work.
+As shown in Figure 7(a), neither Alpa nor Megatron sup-
+ports configurations where the number of devices differs
+across nodes, as both are designed for homogeneous clus-
+ters. In Figure 7(d) and (e),Megatronfails to identify a valid
+parallel strategy that fully utilizes all available devices due
+to its limited parallel strategy search space. Overall, despite
+lacking kernel-level optimizations,Harpconsistently out-
+performs the best baseline (HexiScale) by 1.3×–1.6× across
+all evaluated heterogeneous configurations, demonstrating
+its effectiveness in heterogeneous environments.
+MoE Model.We evaluate the end-to-end performance of
+MoE models under Heterogeneous Setting 2. In addition to
+comparing with HexiScale, we conduct an ablation study by
+replacing our H-1F1B scheduler with a native 1F1B sched-
+uler withinHarp. As shown in Figure 8,Harpwith H-1F1B
+achieves a1 .14×–1.20× speedup over the native 1F1B config-
+uration. This improvement stems from the fact thatHarp’s
+joint optimization of parallel strategy and pipeline schedul-
+ing explicitly accounts for both workload balancing across
+4Lower-bandwidth links are emulated by using Linux trafic control (tc).
+
+HARP: Orchestrating Automated Parallel Training on Heterogeneous GPU Clusters EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+(a) 15B GPT
+2×4 A100, 1×8 V100e
+(b) 15B GPT
+2×4 A100, 4×4 V100e
+(c) 15B GPT
+1×8 A100, 3×8 V100e
+(d) 15B GPT
+1×8 A100, 4×8 V100e
+(e) 30B GPT
+1×8 A100, 4×8 V100e
+(f) 30B GPT
+2×8 A100, 2×8 V100e
+(g) 39B GPT
+2×8 A100, 4×8 V100e
+(h) 39B GPT
+4×8 A100, 4×8 V100e
+0
+25
+50
+75
+100
+125Time per Step (s)
+×
+66.8
+51.5
+× ×
+102.5
+93.0
+62.5
+×
+76.5
+51.4 44.3
+96.3
+114.2
+102.2
+84.5
+91.2
+68.9 62.1 55.1
+96.0 93.2 87.7
+65.171.2
+49.4
+40.6 34.2
+65.4 67.7 61.5
+44.4
+(1.0×)
+(1.0×) (1.0×) (1.0×)
+(1.0×) (1.0×) (1.0×)
+(1.0×)(1.3×)
+(1.4×)
+(1.5×) (1.6×)
+(1.5×) (1.4×) (1.4×)
+(1.5×)
+Megatron Alpa HexiScale Harp
+Figure 7.End-to-end training latency of Harp compared with baselines on GPT model.
+(a) 7B MoE
+1x4 V100e, 1x2 A100
+(b) 7B MoE
+1x8 V100e, 1x2 A100
+(c) 10B MoE
+1x8 V100e, 2x2 A100
+0
+10
+20
+30
+40Time per Step (s)
+35.2
+23.9 23.9
+21.1
+14.7 13.6
+18.5
+12.2 11.6
+(1.00×)
+(1.00×) (1.00×)
+(1.90×)
+(1.96×) (2.07×)
+HexiScale Harp (1F1B) Harp
+Figure 8.End-to-end training latency of Harp compared
+with baselines on MoE model.
+heterogeneous devices and communication-compute over-
+lap across heterogeneous networks. For instance, in the 10B
+MoE experiment (8×V100e + 4×A100),Harppartitions the
+model into four pipeline stages and generates a non-uniform
+warm-up sequence of [5, 4, 2, 1] forward microbatches. This
+schedule ensures fully communication hiding during the
+steady phase, significantly enhancing e2e throughput.
+Furthermore, even when both systems use the 1F1B sched-
+uler,Harp’s planner outperforms HexiScale by1 .63×–1.75×
+on MoE workloads—a more pronounced advantage than ob-
+served in GPT models. This is primarily due to HexiScale’s
+limited inter-op planning layer granularity. HexiScale treats
+a standard decoder layer as the atomic unit for inter-op plan-
+ning and assumes all layers are identical. However, the MoE
+models in our evaluation consist of interleaved MoE and
+standard decoder layers. To accommodate this, HexiScale
+is forced to logically group these distinct layers into pairs,
+reducing the effective search space to only 8 units for an
+8+8 layer model. In contrast,Harp’s planner can handle het-
+erogeneous layer types and partitions the model at a much
+finer granularity (e.g., 50 layers). This expanded search space
+allowsHarpto more effectively balance computational tasks
+with the diverse compute capacities of heterogeneous device.
+6.1.2 Other Baseline.We do not include Metis [ 26] in our
+comparative analysis primarily due to its architectural con-
+straints. First, the current implementation of the Metis plan-
+ner requires a uniform number of GPUs across all nodes, in-
+cluding heterogeneous ones. This constraint is incompatible
+with many real-world heterogeneous scenarios, such as our
+Heterogeneous Setting 2 and 3, where enforcing such unifor-
+mity would restrict the usable GPU count to only 6 instead of
+the full 12, leading to significant throughput degradation. Sec-
+ond, prior evaluations by Yan et al.[31] have demonstrated
+that HexiScale consistently outperforms Metis, achieving
+performance improvements of1 .6× to1 .9×. Given that Hex-
+iScale already represents a state-of-the-art advancement over
+Metis, we focus our comparative analysis on HexiScale.
+6.1.3 Pipeline Breakdown Analysis.Figure 9 shows the
+stage-wise breakdown of computation, communication, and
+idle time (pipeline bubbles) under the same configuration as
+Figure 7(h). Communication latency reflects only active data
+transfers on NICs, while idle waiting is attributed to bub-
+bles. This breakdown analysis reveals the sources ofHarp’s
+performance advantage.
+Load Balance Analysis.To quantify the degree of imbal-
+ance, we define the load-balancing metric𝜂:
+𝜂=1−
+Í𝑑
+𝑖=1 (𝑡𝑑 max −𝑡𝑑 𝑖 ) ·PeakFlops 𝑖
+𝑡𝑑 max ·Í𝑑
+𝑖=1 PeakFlops𝑖
+×100%,(17)
+where 𝑑 is the number of devices, 𝑡𝑑𝑖 is the actual compute
+time of device 𝑖, PeakFlops𝑖 is its theoretical peak FLOP/s,
+and 𝑡𝑑 max =max 𝑑
+𝑖=1 𝑡𝑑𝑖 is the maximum compute time among
+all devices. 𝜂 ranges from (0%, 100%], with 𝜂= 100%indicat-
+ing perfect balance, i.e., identical compute times across all
+devices. We adopt 𝜂 in our evaluation to measure how well
+different strategies balance heterogeneous workloads.
+From the results, both Megatron and Alpa overlook the
+performance gap between A100 and V100e GPUs. For ex-
+ample, in Figure 9(a), stages mapped to V100es in Megatron
+take up to2 .6× longer than those on A100s. In contrast,
+in Figure 9(c) and (d), HexiScale andHarpallocate work-
+loads proportionally to device capabilities, thereby reducing
+idle time. However, HexiScale performs inter-op planning at
+coarse layer granularity; in this example, it aggregates the
+embedding and output layers into boundary stages, thereby
+inflating their workload and reducing load-balancing score
+𝜂 to88 .4%. By comparison,Harpdeliberately assigns fewer
+layers to slower V100es to improve the throughput of faster
+A100s, striking a better balance with 𝜂= 94.8%and thereby
+achieving higher end-to-end performance.
+Overlap Analysis.Beyond load balancing, differences in
+communication–computation overlap also significantly im-
+pact performance. As shown in Figure 9(a),Megatronover-
+laps 74.7% of communication latency. This is because, under
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Antian Liang et al.
+1 2 3 4 5 6 7 8 9 10111213141516
+0
+20
+40
+60
+80Time (s)
+overlap 74.7% (stage 9)
+(a) Megatron(η=57.8%)
+1 2 3 4 5 6 7 8 9 10111213141516
+0
+20
+40
+60
+80
+100 overlap 66.7% (stage 4)
+(b) Alpa(η=44.9%)
+1 2 3 4 5 6 7 8 9 10111213141516
+Pipeline stage number
+0
+20
+40
+60
+80Time (s)
+overlap 4.9% (stage 8)
+(c) HexiScale(η=88.4%)
+1 2 3 4 5 6 7 8 9 10 11 12 13 14
+Pipeline stage number
+0
+10
+20
+30
+40
+50 overlap 99.2% (stage 4)
+(d) Harp(η=94.8%)
+Compute on V100e
+Compute on A100
+Comm. overlapped in compute
+Comm. in bubble
+Pipeline Bubble
+Figure 9.Stage-wise breakdown of computation, communi-
+cation, and idle bubbles within one iteration for the configu-
+ration in Figure 7(h). For each framework, we annotate the
+communication–latency overlap ratio at the stage located
+on the subcluster boundary.
+data-parallel training, where multiple processGroups man-
+age different pipelines, inter-stage communication from one
+pipeline can overlap with computation from another. In con-
+trast, Figure 9(c) shows thatHexiScaleoverlaps only 4.9%.
+To support heterogeneous pipeline parallelism, it enforces
+strict synchronization across pipelines, thereby losing the
+opportunity for overlap provided by data parallelism. The
+small amount of overlap observed is implicitly contributed
+by TCP buffer effects. Figure 9(b) illustrates thatAlpa, which
+uses SPMD-style data parallelism, cannot exploit data paral-
+lelism for overlap either. However, by employing Eager-1F1B
+scheduling, it achieves 66.7% overlap. Finally, as shown in
+Figure 9(d),Harpleverages the adaptive H-1F1B scheduler.
+In this case, since 𝑐<𝑡 max, almost all communication is
+overlapped. Notably, unlike other frameworks,Alpauses
+Ethernet NICs for communication across homogeneous sub-
+clusters but RDMA within each subcluster; this benefit comes
+from its heterogeneous runtime, which adaptively selects
+the appropriate network interface.
+6.2 Performance Comparison on Heterogeneous and
+Homogeneous Clusters
+We evaluate the end-to-end training latency of Megatron,
+Alpa, HexiScale, and Harp on homogeneous clusters, and
+use these results as the baseline. We then compareHarp’s
+performance on heterogeneous clusters (Figure 7(b,e,f,h))
+against this homogeneous baseline to assess its ability to fully
+exploit heterogeneous resources. Each heterogeneous cluster
+is chosen such that its theoretical peak FLOP/s lies within
+87–93% of that of the corresponding homogeneous cluster.
+Latency results in Figure 10 are normalized by this ratio to
+ensure fairness. For completeness, we further distinguish two
+versions of Megatron: (i) the latest fully optimized release,
+(a) 15B GPT
+16 A100
+(b) 30B GPT
+24 A100
+(c) 39B GPT
+48 A100
+30
+40
+50
+60
+70
+80
+Time per Step (s)
+56.7
+68.9
+48.949.5
+56.7
+44.2
+47.5
+66.8
+43.745.7
+56.6
+36.8
+53.3
+67.0
+46.244.5
+56.7
+63.2
+41.4
+Alpa
+HexiScale
+Harp
+Megatron(latest)
+Megatron(JIT + w/o SP)
+Harp Case 1 (2×4 A100, 4×4 V100e)
+Harp Case 2 (1×8 A100, 4×8 V100e)
+Harp Case 3 (2×8 A100, 2×8 V100e)
+Harp Case 4 (4×8 A100, 4×8 V100e)
+Figure 10.Comparison of end-to-end training latency across
+homogeneous and heterogeneous GPU clusters.
+(a) 2.6B GPT
+1x8 V100, 1x2 V100e,
+1x2 A100
+(b) 2.6 GPT
+1x8 V100, 1x2 V100e
+(c) 7B GPT
+1x8 V100, 1x2 V100e,
+1x2 A100
+(d) 7B GPT
+1x8 V100, 1x2 V100e
+0
+25
+50
+75
+100Time per Step (s)
+34.5
+62.6
+45.0 43.2
+67.2
+83.6
+28.3
+36.6
+52.1
+75.7
+(1.00×) (1.00×)
+(1.00×)
+(1.00×)
+(1.59×)
+(1.18×)
+(1.29×)
+(1.10×)
+HexiScale(1-byte) HexiScale Harp
+Figure 11.Comparison of end-to-end training latency for
+heterogenous cluster with 3 up to homogeneous sub-cluster.
+and (ii) a conservative lower-bound configuration using only
+PyTorch JIT with sequence parallelism disabled.
+As shown in Figure 10(c), we compareHarpon a heteroge-
+neous cluster with its homogeneous baseline. Although the
+heterogeneous cluster provides only 93% of the peak FLOP/s
+of the homogeneous one,Harpstill sustains 82.7% of Mega-
+tron’s throughput. In an even more extreme configuration
+(Figure 10(a)),Harpon a heterogeneous cluster even outper-
+forms all homogeneous baselines. This advantage arises from
+the larger aggregate memory of the heterogeneous cluster,
+which allows for higher degrees of data parallelism. These
+results highlight thatHarpcan fully exploit heterogeneous
+compute resources, even in the presence of slow network
+bottlenecks.
+6.3 Scalability across Subcluster Number
+To assess howHarphandles increasing heterogeneity and
+cluster scale, we compare its performance with HexiScale
+using Heterogeneous Setting 3. Specifically, we evaluate two
+configurations: a dual-subcluster setup (V100 + V100e) and
+a triple-subcluster setup (V100 + V100e + A100), using GPT-
+2.6B and GPT-6.7B as workloads. In the triple-subcluster
+setup, the A100 nodes are connected to the V100/V100e nodes
+via 5 Gbps links, whereas the V100 and V100e subclusters
+are interconnected via a high-speed 200 Gbps IB network.
+Additionally, we introduce an alternative baseline for Hex-
+iScale in the triple-subcluster configuration by reducing all
+inter-stage data transfers to a 1-byte tensor. This baseline
+eliminates pipeline communication overhead, allowing us
+to isolate and evaluate the intrinsic quality of the parallel
+
+HARP: Orchestrating Automated Parallel Training on Heterogeneous GPU Clusters EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+strategies generated byHarp’s and HexiScale’s planners,
+independent of pipeline communication overhead.
+As shown in Figure 11,Harpachieves a1 .1×–1.2×
+speedup over HexiScale in both the dual-subcluster setup
+and the 1-byte communication control case. Furthermore,
+we profile the execution and find that the performance gap
+widens significantly in highly heterogeneous scenarios. This
+divergence stems fromHarp’s ability to perform fine-grained
+inter-op partitioning, which enables task allocations to pre-
+cisely match the heterogeneous compute capacities of each
+submesh. These results demonstrate that by searching at a
+finer granularity,Harp’s strategy planner can identify more
+balanced parallel strategies that remain unattainable for ex-
+isting coarse-grained methods in complex environments.
+Furthermore, in the V100+V100e+A100 setting,Harp’s
+runtime dynamically selects network interface cards (NICs)
+based on the specific interconnect environment and adap-
+tively tunes its pipeline scheduling strategy. In contrast, Hex-
+iScale relies on the native 1F1B scheduler, which fails to
+overlap stage-to-stage communication overhead. Moreover,
+HexiScale’s network selection is constrained: it must uni-
+formly employ either IB or Ethernet across all nodes. If even
+a single node lacks an IB connection, the high-speed IB inter-
+faces on all other nodes remain underutilized. Consequently,
+Harpoutperforms HexiScale by1 .3×–1.6× in end-to-end
+training throughput.
+6.4 Sensitivity to Cross-Cluster Bandwidths
+To evaluate the impact of cross-cluster bandwidth, we use
+the heterogeneous configuration in Figure 7(h) and throttle
+the cross-cluster links from 10 Gbps down to 3 Gbps using
+Linux tc. As shown in Figure 12, HexiScale is highly sensi-
+tive to bandwidth, with latency growing roughly inversely
+proportional to the available bandwidth, since it cannot ex-
+plicitly overlap communication with computation. Megatron
+relies only on data parallelism and TCP buffering to implic-
+itly overlap communication. As a result, when bandwidth
+falls below 7 Gbps, its trend converges with that of HexiScale.
+In contrast,Harpmaintains stable step time until the band-
+width drops to around 3 Gbps, at which point𝑐>𝑡 max and
+the inter-stage communication overhead surpasses the total
+computation cost. Interestingly, Alpa exhibits a similar inflec-
+tion point asHarp, suggesting that under this configuration,
+Eager-1F1B and H-1F1B have comparable sensitivity to cross-
+cluster bandwidth. However, this does not imply equivalent
+overlap capability. As shown in Figure 9, Alpa suffers from
+substantial load imbalance that doubles 𝑡max compared to
+Harp, which masks the limitations of its weaker overlap
+strategy in this experiment.
+6.5 Ablation Study of Layer Granularity
+We examine the effectiveness of applying heterogeneous
+inter-op parallel strategy planning at different layer granu-
+larities. Using the heterogeneous configuration in Figure 7(h),
+10 9 8 7 6 5 4 3
+Cross-Cluster Bandwidth (Gbps)
+40
+60
+80
+100Time per Step (s)
+83.4 83.4 83.0 83.8 83.9 84.1 85.1
+101.7
+43.2 43.4 43.3 43.2 43.3 43.4 43.8
+52.4
+Megatron Alpa HexiScale Harp
+Figure 12.End-to-end training latency of different systems
+under varying cross-cluster bandwidths (3–10 Gbps).
+(a) 39B GPT
+4×8 A100, 4×8 V100e
+0
+25
+50
+75
+100
+125Time per Step (s)
+71.8
+53.5 51.8
+44.4
+#Layer=8
+#Layer=16
+#Layer=48
+#Layer=146 (Harp)
+10Gbps 5Gbps
+(b) 30B GPT    1×8 A100, 4×8 V100e
+3Gbps
+0
+50
+100
+150
+200
+250
+89.3
+135.0
+223.8
+65.4 65.4 66.9
+w/o Considering communication cost
+Considering communication cost (ours)
+Figure 13.(a) Effect of fine layer granularity, (b) Effect of
+joint optimization of planning and scheduling.
+we evaluate three baseline granularities withHarp’s runtime
+including #layer-8, #layer-16 and #layer-48. As shown in Fig-
+ure 13(a), strategies planned onHarp’s fine-grained layer
+sequence consistently outperform all baselines by 1.2×–1.6×,
+demonstrating the necessity of fine-grained decomposition.
+6.6 Ablation Study of Joint Optimization
+We evaluate the effectiveness of jointly optimizing parallel
+strategy planning and pipeline scheduling under the het-
+erogeneous configuration in Figure 7(e). Specifically, we
+compareHarpwith a baseline thatignores communication
+cost, where parallel strategies are planned assuming zero
+communication overhead, i.e., by setting 𝐶(𝑖)= 0for all
+𝑖∈ { 1, . . . , 𝑠}. As shown in Figure 13(b), the performance
+of baseline is substantially worse thanHarp, resulting in a
+1.4×–3.3× slowdown. This is because the size of tensor trans-
+ferred across stages can vary substantially depending on the
+chosen inter-op parallel strategy. We inspected the inter-op
+parallel strategy generated by this baseline, and observed
+that it achieved a high load-balancing score ( 𝜂= 94.8%).
+However, it assigned two large tensors to the bottleneck
+link, incurring5 × higher communication overhead than
+our method. In contrast,Harp’s strategy transmits only
+the smaller (Batch_Size,Seq_Len,Hid_Dim) tensor over the
+bottleneck. Thus, even with a lower load-balancing score
+(𝜂= 93.3%),Harpdelivers markedly better end-to-end per-
+formance. These results demonstrate that explicitly account-
+ing for communication cost is essential for planning on het-
+erogeneous networks.
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Antian Liang et al.
+6.7 Search Overhead
+We evaluate the planning overhead of a heterogeneous con-
+figuration in Figure 7 (h). Without our optimizations (Alpa’s
+default mechanisms), profiling alone takes more than 10
+hours and the DP search exceeds 100 hours, making plan-
+ning impractical. In contrast,Harpcompletes profiling in
+1248 seconds and finishes the DP search in just 133 seconds,
+reducing the total overhead to about 23 minutes. We further
+evaluate the scalability of our planner under heterogeneous
+configurations, as shown in Figure 7(e–h). As the model and
+cluster scale up, the planning overhead actually decreases
+(47 min → 44 min → 33 min → 23 min). This trend arises
+because both GPT-30B and GPT-39B share the same layer
+granularity of# 𝐿𝑎𝑦𝑒𝑟= 146. While larger clusters introduce
+additional profiling and searching complexity, they also in-
+crease the proportion of candidate stage–mesh pairs that can
+be pruned. In addition, the number of CPU cores available
+for parallel profiling and searching grows with cluster size,
+further reducing the overhead. These results demonstrate
+that our layer-construction method, zero-redundant profiler,
+and system-level optimizations for dynamic programming
+search make fine-grained heterogeneous planning practical
+and efficient for large-scale model training.
+7 Discussion
+Fault Tolerance and Dynamic Preemption.Harpcan
+rapidly regenerate heterogeneous parallel strategies when
+the underlying training infrastructure changes, as demon-
+strated by our evaluation of search overhead in §6.7. How-
+ever, the current implementation does not yet support recov-
+ery from hardware preemption or failures during runtime.
+Fully addressing such scenarios would require an integrated
+framework for automatic checkpointing and dynamic re-
+profiling. We consider the development of a fault-tolerant,
+elastic scheduling system for heterogeneous environments
+as an important direction for our future work.
+Impact of Resource Contention.In frameworks that sup-
+port varied data and tensor parallelism across stages, col-
+lective communication (e.g., broadcast) is often preferred
+for inter-stage transfers [ 38]. However, such primitives
+consume more GPU resources than P2P kernels, often
+degrading the performance of concurrent computations.
+While we currently mitigate this interference by capping
+NCCL_MAX_CTAS, this static approach is suboptimal for
+heterogeneous clusters. Different GPU architectures exhibit
+vastly different SM counts and scheduling behaviors, neces-
+sitating a more dynamic, architecture-aware resource par-
+titioning strategy to balance communication and compute
+efficiency.
+8 Related Work
+Many recent researches have explored optimized paral-
+lel training strategies tailored for heterogeneous clusters.
+HAP [34] extends the SPMD (Single Program Multiple Data)
+paradigm to heterogeneous accelerators by introducing adap-
+tive sharding ratios for tensor dimensions, while Hetu-
+V2 [10] proposes a unified H-SPMD abstraction to manage
+heterogeneous workloads across various hardware types.
+To address heterogeneity on inter-op level, PipePar [ 33],
+AMP [9], and HetHub [ 29] partition computation graphs
+into pipeline stages with uneven workload, ensuring bal-
+anced execution across accelerators with varying capabil-
+ities. Metis [26] incorporates heterogeneity into both data
+and pipeline parallelism dimensions. Expanding on this, Hex-
+iScale [31] further introduces asymmetric tensor partitioning
+and allows for stage-wise variations in both the number of
+decoder layers and the degree of tensor parallelism. More
+recently, a concurrent work, Sailor [25], introduced an auto-
+mated distributed training framework tailored for dynamic,
+heterogeneous, and geo-distributed clusters. Sailor special-
+izes in system elasticity, employing a sub-second strategy
+search to enable rapid, automated fault recovery and adapta-
+tion within volatile resource pools.
+For pipeline schedulers, early systems like GPipe [7] and
+PipeDream [14, 15] extended native model parallelism into
+pipelining. Megatron[ 16] proposed interleaved pipelines,
+while Chimera [11] introduced bidirectional pipelines, both
+reducing pipeline bubbles. Eager-1F1B [38] increases warm-
+up launching counts to overlap computation and communi-
+cation in the steady phase, and Zero-Bubble pipeline [ 19]
+further splits backward passes for finer-grained overlap.
+9 Conclusion
+We presentHarp, an automated parallel training frame-
+work for heterogeneous clusters.Harpintroduces an ef-
+ficient fine-grained parallel strategy planner that mitigates
+communication overhead while maintaining balanced loads
+across heterogeneous accelerators. With a heterogeneity-
+aware pipeline scheduler, Harp achieves the theoretical up-
+per bound of computation–communication overlap with min-
+imal memory overhead. Our evaluation demonstrates that
+Harpdelivers1.3×–1.6×higher performance than state-of-
+the-art frameworks designed for model training on hetero-
+geneous clusters.
+10 Acknowledgements
+We thank the anonymous reviewers and our shepherd for
+their insightful feedback. We also thank the National Super-
+computing Center (Jinan) team for their technical support.
+This work was supported by the Project of Key R&D Pro-
+gram of Shandong Province (Grant No. 2024CXGC010113).
+We are also grateful to Jingfan Yao and Tian Jiang for pro-
+viding essential network service support. Furthermore, we
+appreciate the helpful discussions and feedback from Foteini
+Strati, Fangcheng Fu, Ran Yan, Lixia Chen, Yangguang Shao,
+and Hangyu Zhang.
+
+HARP: Orchestrating Automated Parallel Training on Heterogeneous GPU Clusters EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+References
+[1] Josh Achiam, Steven Adler, Sandhini Agarwal, Lama Ahmad, Ilge
+Akkaya, Florencia Leoni Aleman, Diogo Almeida, Janko Altenschmidt,
+Sam Altman, Shyamal Anadkat, et al . 2023. Gpt-4 technical report.
+arXiv preprint arXiv:2303.08774(2023).
+[2] Tom Brown, Benjamin Mann, Nick Ryder, Melanie Subbiah, Jared D
+Kaplan, Prafulla Dhariwal, Arvind Neelakantan, Pranav Shyam, Girish
+Sastry, Amanda Askell, et al . 2020. Language models are few-shot
+learners.Advances in neural information processing systems33 (2020),
+1877–1901.
+[3] Tri Dao. 2024. FlashAttention-2: Faster Attention with Better Paral-
+lelism and Work Partitioning. InInternational Conference on Learning
+Representations (ICLR).
+[4] Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher Ré.
+2022. FlashAttention: Fast and Memory-Efficient Exact Attention with
+IO-Awareness. InAdvances in Neural Information Processing Systems
+(NeurIPS).
+[5] Roy Frostig, Matthew James Johnson, and Chris Leary. 2018. Compiling
+machine learning programs via high-level tracing.Systems for Machine
+Learning4, 9 (2018).
+[6] Google. 2026. Google Cloud Provider.https://cloud.google.com/, Last
+accessed on 2026-02-28.
+[7] Yanping Huang, Youlong Cheng, Ankur Bapna, Orhan Firat, Dehao
+Chen, Mia Chen, HyoukJoong Lee, Jiquan Ngiam, Quoc V Le, Yonghui
+Wu, et al. 2019. Gpipe: Efficient training of giant neural networks
+using pipeline parallelism.Advances in neural information processing
+systems32 (2019).
+[8] Vijay Anand Korthikanti, Jared Casper, Sangkug Lym, Lawrence
+McAfee, Michael Andersch, Mohammad Shoeybi, and Bryan Catan-
+zaro. 2023. Reducing activation recomputation in large transformer
+models.Proceedings of Machine Learning and Systems5 (2023).
+[9] Dacheng Li, Hongyi Wang, Eric Xing, and Hao Zhang. 2022. Amp:
+Automatically finding model parallel strategies with heterogeneity
+awareness.Advances in Neural Information Processing Systems35
+(2022), 6630–6639.
+[10] Haoyang Li, Fangcheng Fu, Hao Ge, Sheng Lin, Xuanyu Wang, Jiawen
+Niu, Xupeng Miao, and Bin Cui. 2025. Hetu v2: A General and Scalable
+Deep Learning System with Hierarchical and Heterogeneous Single
+Program Multiple Data Annotations.arXiv preprint arXiv:2504.20490
+(2025).
+[11] Shigang Li and Torsten Hoefler. 2021. Chimera: efficiently training
+large-scale neural networks with bidirectional pipelines. InProceed-
+ings of the International Conference for High Performance Computing,
+Networking, Storage and Analysis. 1–14.
+[12] Lianmin Zheng. 2022. Github repository: alpa-projects/alpa.https:
+//github.com/alpa-projects/alpa, Last accessed on 2025-01-05.
+[13] Philipp Moritz, Robert Nishihara, Stephanie Wang, Alexey Tumanov,
+Richard Liaw, Eric Liang, Melih Elibol, Zongheng Yang, William Paul,
+Michael I Jordan, et al. 2018. Ray: A distributed framework for emerg-
+ing {AI} applications. In13th USENIX symposium on operating systems
+design and implementation (OSDI 18). 561–577.
+[14] Deepak Narayanan, Aaron Harlap, Amar Phanishayee, Vivek Seshadri,
+Nikhil R Devanur, Gregory R Ganger, Phillip B Gibbons, and Matei
+Zaharia. 2019. PipeDream: generalized pipeline parallelism for DNN
+training. InProceedings of the 27th ACM symposium on operating sys-
+tems principles. 1–15.
+[15] Deepak Narayanan, Amar Phanishayee, Kaiyu Shi, Xie Chen, and
+Matei Zaharia. 2021. Memory-efficient pipeline-parallel dnn training.
+InInternational Conference on Machine Learning. PMLR, 7937–7947.
+[16] Deepak Narayanan, Mohammad Shoeybi, Jared Casper, Patrick LeGres-
+ley, Mostofa Patwary, Vijay Korthikanti, Dmitri Vainbrand, Prethvi
+Kashinkunti, Julie Bernauer, Bryan Catanzaro, et al. 2021. Efficient
+large-scale language model training on gpu clusters using megatron-
+lm. InProceedings of the International Conference for High Performance
+Computing, Networking, Storage and Analysis. 1–15.
+[17] Nvidia. 2025. Nvida SuperNIC.https://www.nvidia.cn/networking/
+products/ethernet/supernic/, Last accessed on 2025-09-21.
+[18] Nvidia. 2025. The nvidia collective communication library.https:
+//github.com/openxla/xla, Last accessed on 2025-09-21.
+[19] Penghui Qi, Xinyi Wan, Guangxing Huang, and Min Lin. 2023. Zero
+bubble pipeline parallelism.arXiv preprint arXiv:2401.10241(2023).
+[20] Alec Radford, Karthik Narasimhan, Tim Salimans, Ilya Sutskever, et al.
+2018. Improving language understanding by generative pre-training.
+(2018).
+[21] Alec Radford, Jeffrey Wu, Rewon Child, David Luan, Dario Amodei,
+Ilya Sutskever, et al. 2019. Language models are unsupervised multitask
+learners.OpenAI blog1, 8 (2019), 9.
+[22] Samyam Rajbhandari, Jeff Rasley, Olatunji Ruwase, and Yuxiong He.
+2020. Zero: Memory optimizations toward training trillion param-
+eter models. InSC20: International Conference for High Performance
+Computing, Networking, Storage and Analysis. IEEE, 1–16.
+[23] Max Ryabinin, Tim Dettmers, Michael Diskin, and Alexander Borzunov.
+2023. Swarm parallelism: Training large models can be surprisingly
+communication-efficient. InInternational Conference on Machine Learn-
+ing. PMLR, 29416–29440.
+[24] Mohammad Shoeybi, Mostofa Patwary, Raul Puri, Patrick LeGresley,
+Jared Casper, and Bryan Catanzaro. 2019. Megatron-lm: Training multi-
+billion parameter language models using model parallelism.arXiv
+preprint arXiv:1909.08053(2019).
+[25] Foteini Strati, Zhendong Zhang, George Manos, Ixeia Sánchez Périz,
+Qinghao Hu, Tiancheng Chen, Berk Buzcu, Song Han, Pamela Delgado,
+and Ana Klimovic. 2025. Sailor: Automating distributed training over
+dynamic, heterogeneous, and geo-distributed clusters. InProceedings
+of the ACM SIGOPS 31st Symposium on Operating Systems Principles.
+204–220.
+[26] Taegeon Um, Byungsoo Oh, Minyoung Kang, Woo-Yeon Lee, Goeun
+Kim, Dongseob Kim, Youngtaek Kim, Mohd Muzzammil, and Myeong-
+jae Jeon. 2024. Metis: Fast Automatic Distributed Training on Het-
+erogeneous {GPUs }. In2024 USENIX Annual Technical Conference
+(USENIX ATC 24). 563–578.
+[27] Xiaofeng Wu, Jia Rao, and Wei Chen. 2024. ATOM: Asynchronous
+Training of Massive Models for Deep Learning in a Decentralized
+Environment.arXiv preprint arXiv:2403.10504(2024).
+[28] XLA and TensorFlow teams. 2017. XLA — TensorFlow, com-
+piled.https://tensorflow.google.cn/xla?hl=zh-cn#inspect_compiled_
+programs, Last accessed on 2024-05-07.
+[29] Si Xu, Zixiao Huang, Yan Zeng, Shengen Yan, Xuefei Ning, Haolin
+Ye, Sipei Gu, Chunsheng Shui, Zhezheng Lin, Hao Zhang, et al. 2024.
+HetHub: A Heterogeneous distributed hybrid training system for large-
+scale models.arXiv e-prints(2024), arXiv–2405.
+[30] Yuanzhong Xu, HyoukJoong Lee, Dehao Chen, Blake Hechtman, Yan-
+ping Huang, Rahul Joshi, Maxim Krikun, Dmitry Lepikhin, Andy Ly,
+Marcello Maggioni, et al. 2021. GSPMD: general and scalable paral-
+lelization for ML computation graphs.arXiv preprint arXiv:2105.04663
+(2021).
+[31] Ran Yan, Youhe Jiang, Xiaonan Nie, Fangcheng Fu, Bin Cui, and
+Binhang Yuan. 2024. HexiScale: Accommodating Large Language
+Model Training over Heterogeneous Environment.arXiv preprint
+arXiv:2409.01143(2024).
+[32] Binhang Yuan, Yongjun He, Jared Davis, Tianyi Zhang, Tri Dao, Beidi
+Chen, Percy S Liang, Christopher Re, and Ce Zhang. 2022. Decentral-
+ized training of foundation models in heterogeneous environments.
+Advances in Neural Information Processing Systems35 (2022), 25464–
+25477.
+[33] Jinghui Zhang, Geng Niu, Qiangsheng Dai, Haorui Li, Zhihua Wu, Fang
+Dong, and Zhiang Wu. 2023. PipePar: Enabling fast DNN pipeline
+parallel training in heterogeneous GPU clusters.Neurocomputing555
+(2023), 126661.
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Antian Liang et al.
+[34] Shiwei Zhang, Lansong Diao, Chuan Wu, Zongyan Cao, Siyu Wang,
+and Wei Lin. 2024. HAP: SPMD DNN Training on Heterogeneous
+GPU Clusters with Automated Program Synthesis. InProceedings of
+the Nineteenth European Conference on Computer Systems. 524–541.
+[35] WenZheng Zhang, Yang Hu, Jing Shi, and Xiaoying Bai. 2024. Poplar:
+Efficient Scaling of Distributed DNN Training on Heterogeneous GPU
+Clusters.arXiv preprint arXiv:2408.12596(2024).
+[36] WenZheng Zhang, Yang Hu, Jing Shi, and Xiaoying Bai. 2025. Poplar:
+efficient scaling of distributed DNN training on heterogeneous GPU
+clusters. InProceedings of the Thirty-Ninth AAAI Conference on Artifi-
+cial Intelligence and Thirty-Seventh Conference on Innovative Applica-
+tions of Artificial Intelligence and Fifteenth Symposium on Educational
+Advances in Artificial Intelligence (AAAI’25/IAAI’25/EAAI’25). AAAI
+Press, Article 2519, 9 pages. doi:10.1609/aaai.v39i21.34417
+[37] Lianmin Zheng, Zhuohan Li, Hao Zhang, Yonghao Zhuang, Zhifeng
+Chen, Yanping Huang, Yida Wang, Yuanzhong Xu, Danyang Zhuo,
+Eric P Xing, et al. 2022. Alpa: Automating inter-and {Intra-Operator}
+parallelism for distributed deep learning. In16th USENIX Symposium
+on Operating Systems Design and Implementation (OSDI 22). 559–578.
+[38] Yonghao Zhuang, Lianmin Zheng, Zhuohan Li, Eric Xing, Qirong Ho,
+Joseph Gonzalez, Ion Stoica, Hao Zhang, and Hexu Zhao. 2023. On
+optimizing the communication of model parallelism.Proceedings of
+Machine Learning and Systems5 (2023).
+
+HARP: Orchestrating Automated Parallel Training on Heterogeneous GPU Clusters EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+A Artifact Appendix
+A.1 Abstract
+The HARP artifact includes the source code of the
+heterogeneity-aware planner, the adaptive H-1F1B runtime
+scheduler, and the benchmarking suite used in the paper. It
+is built upon the Alpa, JAX, and Ray. We provide a Docker-
+based environment to simplify the setup of heterogeneous
+GPU clusters and include scripts to reproduce the automated
+parallelization planning and scheduling logic.
+A.2 Description & Requirements
+A.2.1 How to access.This artifact is archived on Zenodo
+(https://doi.org/10.5281/zenodo.18909673) and Github (https:
+//github.com/Lssyes/harp)
+A.2.2 Hardware dependencies.A minimum of two
+nodes is required, each equipped with at least one NVIDIA
+GPU. HARP is designed for heterogeneous setups (e.g., A100
++ V100 nodes or RTX 4080 + 4090 nodes). The nodes must
+be interconnected via TCP/IP.
+A.2.3 Software dependencies.The artifact relies on
+Docker (20.10+) and the NVIDIA Container Toolkit. All other
+dependencies, including CUDA 11.3/11.8, JAX, and Ray, are
+encapsulated within the provided Dockerfile.
+A.2.4 Benchmarks.The artifact uses GPT-3 model con-
+figurations of various sizes as the primary workload. Pre-
+configured gin files are provided in the harp_patches/
+alpa/config/ directory. Additionally, we provide a wide
+range of search parameters for different heterogeneous
+cluster configurations in benchmark/suite_auto_gpt.py.
+Users can switch between different suites by modifying the
+arguments ofbenchmark.py.
+A.3 Set-up
+The set-up process consists of environment preparation,
+Docker image building, and Ray cluster initialization. We pro-
+vide a Docker-based encapsulation to ensure environment
+consistency across heterogeneous nodes.
+Environment Preparation
+1. Clone the Repository:Clone the source code along with
+all submodules:
+git clone --recursive \
+https://github.com/Lssyes/harp.git && \
+cd harp
+2. SSH Key Generation:HARP requires SSH for inter-node
+coordination. Generate a key pair in the specific directory
+before building the image:
+mkdir -p docker/ssh_key
+ssh-keygen -t rsa -b 4096 \
+-f ./docker/ssh_key/id_rsa -N ""
+cat ./docker/ssh_key/id_rsa.pub >> \
+./docker/ssh_key/id_rsa/authorized_keys
+Building Docker ImagesOn each node, build the Docker
+image matching its specific GPU architecture (e.g., SM 70 for
+V100, SM 80 for A100). Refer to the README table for the
+correctBASE_IMAGEandSMarguments:
+docker build --build-arg BASE_IMAGE="$BASE_IMAGE" \
+--build-arg SM="$SM" \
+-f docker/build_harp.Dockerfile \
+-t "harp:sm$SM" .
+Profiling and Cluster Launch
+1. Container Startup:Launch the container on all nodes. If a
+shared NFS is available, mount it to/workspace/nfs_share
+to facilitate profile database sharing.
+docker run -it --rm --network host --shm-size 24G \
+--privileged --gpus all \
+-v /path/to/nfs:/workspace/nfs_share harp:sm$SM
+2. Hardware Profiling:Run gen_prof_database.py on
+one representative node for each GPU type to generate the
+cost model (.pkl files). Ensure these files are accessible to
+all nodes via NFS or manualscp.
+3. Ray Initialization:On the head node ( ip_list[0]),
+edit scripts/ray_cluster.sh to include the cluster IP ad-
+dresses and GPU counts, then execute:
+bash /workspace/harp/scripts/ray_cluster.sh
+Select option ‘1’ when prompted to start the heterogeneous
+cluster.
+A.4 Evaluation workflow
+Major Claims
+• (C1): HARP can automatically generate efficient paral-
+lelization strategies for heterogeneous clusters (A100
++ V100). Proven by End-to-End Performance (figure7).
+• (C2): The H-1F1B scheduler achieve better compute-
+communicaiton overlaping across stages on slow net-
+work. Proven by experiment Pipeline Breakdown Anal-
+ysis(figure 8) and exportment Sensitivity to Cross-
+Cluster Bandwidths(figure 10).
+Experiments
+Experiment (E1): End-to-End Performance Verification.
+This experiment compares the end-to-end training latency of
+HARP across various heterogeneous settings against baseline
+frameworks, corresponding to Figure 7 in the paper.
+• [Preparation]Ensure the Ray cluster is initialized
+and profiling databases (.pkl files) for the target het-
+erogeneous GPUs (e.g., A100 and V100) are placed in
+the shared directory.
+• [Execution]On the head node, execute the search and
+training script with the heterogeneity-aware planner
+enabled(refered in README)
+• [Results]The system will output an optimized execu-
+tion plan (sharding and pipeline stages) and a tailored
+pipeline scheduling strategy.
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Antian Liang et al.
+Experiment (E2): Pipeline Breakdown and Overlap
+Analysis.This experiment uses Nsight Systems to profile the
+execution and overlap of computation and communication
+streams under different scheduling policies, corresponding
+to Figure 8.
+• [Execution]Modify the gin-file and
+harp/alpa/global_config.py to toggle sched-
+uling policies. Three configurations should be
+tested:
+1. H-1F1B (HARP):Set enable_H1F1B = True and
+global_config.enable_overlapping = True.
+2. Overlap-friendly (Alpa):Set enable_H1F1B =
+False and global_config.enable_overlapping
+= True.
+3.Vanilla 1F1B:Set both toFalse.
+Run the benchmark withnsys profile to capture the
+timeline.
+• [Results]By inspecting the Nsight Systems UI, re-
+searchers should observe that H-1F1B achieves su-
+perior overlap between computation and cross-mesh
+communication compared to the baselines, as illus-
+trated in the breakdown analysis of Figure 8.
+Experiment (E3): Sensitivity to Cross-Cluster Band-
+width.This experiment evaluates the robustness and perfor-
+mance gains of H-1F1B under varying network bandwidths
+between heterogeneous sub-clusters, corresponding to the
+sensitivity analysis in Figure 9.
+• [Preparation]Use the provided bandwidth control
+scripts (located in /workspace/scripts/network_
+sim.sh) to simulate different cross-cluster intercon-
+nect speeds (e.g., 3-10Gbps).
+• [Execution]Repeat the execution steps from Experi-
+ment (E2) for each simulated bandwidth setting.
+• [Results]The resulting end-to-end performance
+should demonstrate that HARP’s H-1F1B scheduler
+provides higher speedups as the asymmetry between
+inter-node and intra-node bandwidth increases, match-
+ing the trends in the paper.
+B Extend proof of S-stage Balanced
+Pipeline Case
+In this appendix, we provide the detailed derivation of the
+steady-phase latency for an 𝑆-stage balanced pipeline and
+prove that the H-1F1B scheduling strategy minimizes this
+latency.
+B.1 Reduction to a Two-Stage Subproblem
+We employ mathematical induction to extend the two-stage
+base case to a pipeline with 𝑆 stages. Assume that for a
+pipeline with 𝑆−1stages (from stage 2 to 𝑆), the H-1F1B
+scheduler already achieves the minimum steady-phase la-
+tency and a bubble-free execution, where each stage 𝑖∈
+{2, . . . , 𝑆−1}satisfies the launch count𝑁 𝑖.
+The key observation is that the start times of all operations
+on stages3through 𝑆 are recursively determined by the
+schedule of stage 2. Specifically, if the relative start times
+of nodes on stage 2 remain consistent with the (𝑆−1)-stage
+optimal schedule, the later stages will remain bubble-free.
+As shown in Fig. 5(c), by pruning nodes and edges unrelated
+to the boundary between stage 1 and stage 2, we can model
+the interaction as an equivalent two-stage system where the
+schedule for stages2. . . 𝑆is fixed.
+B.2 Path Analysis and Precedence Constraints
+In this reduced setting, we analyze the temporal distance
+between the forward pass 𝐹𝑖,1 and the backward pass 𝐵𝑖,1
+for any microbatch 𝑖 in the steady phase. We categorize the
+paths from𝐹 𝑖,1 to𝐵 𝑖,1 into two types:
+(1) Local Path (𝛾= 0):A path consisting solely of operations
+within stage 1. Due to the 𝑁1 microbatches launched during
+the warm-up phase, the interval between 𝐹𝑖,1 and 𝐵𝑖,1 must
+accommodate 𝑁1 forward and 𝑁1 − 1backward microbatch
+computations, resulting in a total path length of𝑁1𝑓+ (𝑁 1 −
+1)𝑏.
+(2) Round-Trip Paths (𝛾≥ 1):These paths represent de-
+pendencies that traverse the interconnect between stage 1
+and stage 2. Specifically,𝛾 denotes the number of round-trips
+where a dependency chain flows through stage 2 and returns
+to stage 1. Generalizing from the two-stage case, the length
+of such a path is given by:
+[𝑁2+ (𝛾−1) (1−𝛿 1) +1]𝑓+ [𝑁 2+ (𝛾−1) (1−𝛿 1)]𝑏+2𝑐 1𝛾 .(18)
+Notably, the Local Path is a special case of this formulation
+where 𝛾= 0. By incorporating all possible values of 𝛾, the
+temporal distance between the start times of 𝐹𝑖,1 and 𝐵𝑖,1 is
+constrained by the maximum duration across all potential
+dependency paths:
+𝑠(𝐵 𝑖,1)=𝑠(𝐹 𝑖,1) +max
+𝛾≥0
+{[𝑁 2 + (𝛾−1) (1−𝛿 1) +1]𝑓+(19)
+[𝑁2 + (𝛾−1) (1−𝛿 1)]𝑏+2𝑐 1𝛾}.
+Similarly, the time required to complete a "block" of 𝑁1
+microbatches is:
+𝑠(𝐹 𝑖+𝑁 1,1)=𝑠(𝐹 𝑖,1) +max
+𝛾
+{2𝑐1𝛾+(20)
+[𝑁2 + (𝛾−1) (1−𝛿 1) +1] · (𝑓+𝑏)}.
+B.3 End-to-End Latency Analysis
+Given a total of 𝐵 microbatches, the number of steady-phase
+execution blocks is approximately (𝐵−𝑁 1)/𝑁 1. For a suf-
+ficiently large 𝐵, the total steady-phase duration 𝑇(𝛿 1) is
+dominated by the following expression:
+𝑇(𝛿 1)=𝑂(1)+(21)
+𝐵·max
+𝛾
+n [𝑁2 + (𝛾−1) (1−𝛿 1) +1] · (𝑓+𝑏) +2𝑐 1𝛾
+𝑁2 +𝛿 1
+o
+,
+
+HARP: Orchestrating Automated Parallel Training on Heterogeneous GPU Clusters EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+Table 2.MFU of Figure-7.
+Heterogeneous Setting (a) (b) (c) (d) (e) (f) (g) (h)
+Megatron N/A 44.1% 46.8% N/A N/A 35.8% 39.9% 38.2%
+Alpa N/A 38.5% 46.9% 46.0% 41.0% 32.1% 36.3% 28.2%
+HexiScale 41.5% 42.8% 38.8% 37.0% 41.1% 39.4% 42.4% 36.7%
+Harp 53.2% 59.7% 59.4% 59.7% 60.4% 54.2% 60.3% 53.8%
+where 𝑂( 1) represents the overhead from the pipeline
+warm-up and cool-down phases. Let 𝑧(𝛿 1, 𝛾) denote the per-
+microbatch latency term within themaxoperator:
+𝑧(𝛿 1, 𝛾)= [𝑁2 + (𝛾−1) (1−𝛿 1) +1] · (𝑓+𝑏) +2𝑐 1𝛾
+𝑁2 +𝛿 1
+.(22)
+We observe that for the local path ( 𝛾= 0), the expression
+simplifies to 𝑧(𝛿 1, 0)=𝑓+𝑏 , which represents the theo-
+retical minimum latency (the "bubble-free" case). Since the
+local path always exists as a lower bound, achieving optimal
+throughput requires that no round-trip path (𝛾≥ 1) exceeds
+the duration of the local path. This leads to the following
+optimality condition:
+𝑧(𝛿 1, 𝛾) ≤𝑓+𝑏.(23)
+By substituting the definition of 𝑧(𝛿 1, 𝛾) and simplifying
+the inequality, we can eliminate the𝛾, yielding:
+𝛿1 ≥ 2𝑐
+𝑓+𝑏 +1.(24)
+Under the H-1F1B scheduling rule,𝛿1 is selected as the small-
+est integer satisfying Eq. (24), thus ensuring the theoretical
+upper bound of communication hiding is achieved. This com-
+pletes the proof.
+C MFU and parallel strategy of End-to-End
+Experiments.
+Table 3.Parallel Strategy of Harp in Figure-7(a), MFU=53.2%.
+Stage Layer
+Range Cluster Physical
+Mesh
+Logical
+Mesh
+Force DP
+Batch Dim
+1 [0, 39] V100e (1, 8) (2, 4) 0
+2 [40, 92] A100 (1, 4) (1, 4) 0
+3 [93, 145] A100 (1, 4) (1, 4) 0
+Table 4.Parallel Strategy of Harp in Figure-7(b), MFU=59.7%.
+Stage Layer
+Range Cluster Physical
+Mesh
+Logical
+Mesh
+Force DP
+Batch Dim
+1 [0, 15] V100e (1, 4) (4, 1) 0
+2 [16, 32] V100e (1, 4) (4, 1) 0
+3 [33, 49] V100e (1, 4) (4, 1) 0
+4 [50, 66] V100e (1, 4) (4, 1) 0
+5 [67, 76] A100 (1, 1) (1, 1) 0
+6 [77, 86] A100 (1, 1) (1, 1) 0
+7 [87, 106] A100 (1, 2) (2, 1) 0
+8 [107, 126] A100 (1, 2) (2, 1) 0
+9 [127, 145] A100 (1, 2) (2, 1) 0
+Table 5.Parallel Strategy of Harp in Figure-7(c), MFU=59.4%.
+Stage Layer
+Range Cluster Physical
+Mesh
+Logical
+Mesh
+Force DP
+Batch Dim
+1 [0, 12] V100e (1, 4) (4, 1) 0
+2 [13, 26] V100e (1, 4) (4, 1) 0
+3 [27, 40] V100e (1, 4) (4, 1) 0
+4 [41, 54] V100e (1, 4) (4, 1) 0
+5 [55, 82] V100e (1, 8) (8, 1) 0
+6 [83, 97] A100 (1, 2) (2, 1) 0
+7 [98, 114] A100 (1, 2) (2, 1) 0
+8 [115, 145] A100 (1, 4) (4, 1) 0
+Table 6.Parallel Strategy of Harp in Figure-7(d), MFU=59.7%.
+Stage Layer
+Range Cluster Physical
+Mesh
+Logical
+Mesh
+Force DP
+Batch Dim
+1 [0, 21] V100e (1, 8) (8, 1) 0
+2 [22, 44] V100e (1, 8) (8, 1) 0
+3 [45, 67] V100e (1, 8) (8, 1) 0
+4 [68, 90] V100e (1, 8) (8, 1) 0
+5 [91, 118] A100 (1, 4) (4, 1) 0
+6 [119, 145] A100 (1, 4) (4, 1) 0
+Table 7.Parallel Strategy of Harp in Figure-7(e), MFU=60.4%.
+Stage Layer
+Range Cluster Physical
+Mesh
+Logical
+Mesh
+Force DP
+Batch Dim
+1 [0, 10] V100e (1, 4) (4, 1) 0
+2 [11, 22] V100e (1, 4) (4, 1) 0
+3 [23, 34] V100e (1, 4) (4, 1) 0
+4 [35, 46] V100e (1, 4) (4, 1) 0
+5 [47, 58] V100e (1, 4) (4, 1) 0
+6 [59, 70] V100e (1, 4) (4, 1) 0
+7 [71, 82] V100e (1, 4) (4, 1) 0
+8 [83, 94] V100e (1, 4) (4, 1) 0
+9 [95, 107] A100 (1, 2) (1, 2) 0
+10 [108, 132] A100 (1, 4) (2, 2) 0
+11 [133, 145] A100 (1, 2) (2, 1) 0
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Antian Liang et al.
+Table 8.Parallel Strategy of Harp in Figure-7(f), MFU=54.2%.
+Stage Layer
+Range Cluster Physical
+Mesh
+Logical
+Mesh
+Force DP
+Batch Dim
+1 [0, 9] V100e (1, 4) (2, 2) 0
+2 [10, 19] V100e (1, 4) (2, 2) 0
+3 [20, 29] V100e (1, 4) (2, 2) 0
+4 [30, 39] V100e (1, 4) (2, 2) 0
+5 [40, 46] A100 (1, 1) (1, 1) 0
+6 [47, 53] A100 (1, 1) (1, 1) 0
+7 [54, 60] A100 (1, 1) (1, 1) 0
+8 [61, 66] A100 (1, 1) (1, 1) 0
+9 [67, 73] A100 (1, 1) (1, 1) 0
+10 [74, 80] A100 (1, 1) (1, 1) 0
+11 [81, 93] A100 (1, 2) (2, 1) 0
+12 [94, 106] A100 (1, 2) (2, 1) 0
+13 [107, 119] A100 (1, 2) (2, 1) 0
+14 [120, 132] A100 (1, 2) (2, 1) 0
+15 [133, 145] A100 (1, 2) (2, 1) 0
+Table 9.Parallel Strategy of Harp in Figure-7(g), MFU=60.3%.
+Stage Layer
+Range Cluster Physical
+Mesh
+Logical
+Mesh
+Force DP
+Batch Dim
+1 [0, 15] V100e (1, 8) (4, 2) 0
+2 [16, 24] V100e (1, 4) (4, 1) 0
+3 [25, 33] V100e (1, 4) (4, 1) 0
+4 [34, 42] V100e (1, 4) (4, 1) 0
+5 [43, 51] V100e (1, 4) (4, 1) 0
+6 [52, 60] V100e (1, 4) (4, 1) 0
+7 [61, 69] V100e (1, 4) (4, 1) 0
+8 [70, 79] A100 (1, 2) (1, 2) 0
+9 [80, 89] A100 (1, 2) (1, 2) 0
+10 [90, 108] A100 (1, 4) (2, 2) 0
+11 [109, 127] A100 (1, 4) (2, 2) 0
+12 [128, 145] A100 (1, 4) (2, 2) 0
+Table 10.Parallel Strategy of Harp in Figure-7(h),
+MFU=53.8%.
+Stage Layer
+Range Cluster Physical
+Mesh
+Logical
+Mesh
+Force DP
+Batch Dim
+1 [0, 9] V100e (1, 8) (4, 2) 0
+2 [10, 19] V100e (1, 8) (4, 2) 0
+3 [20, 29] V100e (1, 8) (4, 2) 0
+4 [30, 39] V100e (1, 8) (4, 2) 0
+5 [40, 46] A100 (1, 2) (2, 1) 0
+6 [47, 53] A100 (1, 2) (2, 1) 0
+7 [54, 60] A100 (1, 2) (2, 1) 0
+8 [61, 67] A100 (1, 2) (2, 1) 0
+9 [68, 80] A100 (1, 4) (4, 1) 0
+10 [81, 93] A100 (1, 4) (4, 1) 0
+11 [94, 106] A100 (1, 4) (4, 1) 0
+12 [107, 119] A100 (1, 4) (4, 1) 0
+13 [120, 132] A100 (1, 4) (4, 1) 0
+14 [133, 145] A100 (1, 4) (4, 1) 0
+In Appendix C, we provide the Model Flops Utilization (MFU)
+in Table2 and detailed parallel strategies for the end-to-end
+experiments discussed in Section 6.1.1. In our evaluation, the
+V100 and V100e are emulated using NVIDIA A100 GPUs by
+throttling the GPU clock frequency via nvidia-smi -lgc
+585, 585 . While this clock frequency accurately emulates
+the GEMM computational performance of the V100, the I/O
+throughput remains higher than that of native V100 GPUs.
+Consequently, the MFU values reported in this study are
+slightly higher than those achievable on physical V100 hard-
+ware.
+However, it is important to emphasize that this evaluation
+remains fair for two reasons: (1)Harpbases its optimization
+on empirical performance metrics obtained from the profiler
+rather than hard-coded hardware specifications, and (2) all
+baselines are evaluated using the same emulated environ-
+ment. Therefore, the performance gains and comparative
+results presented in this work remain consistent and unbi-
+ased.
+Besides, when analyzing the experimental results, we fo-
+cus on vertical comparisons—evaluating the performance of
+different frameworks within the same heterogeneous setting.
+In contrast, horizontal comparisons of MFU across differ-
+ent heterogeneous settings are generally discouraged. This
+is because the MFU in a heterogeneous environment is de-
+rived as a weighted average of disparate hardware capacities,
+which can make such cross-setting comparisons suscepti-
+ble to Simpson’s Paradox. Consequently, a higher aggregate
+MFU in one heterogeneous configuration does not necessar-
+ily imply superior hardware utilization over a lower MFU in
+another.
+D Hardware specifications of
+Heterogeneous Setting 1
+Table 11 summarizes the detailed hardware specifications
+for Heterogeneous Setting 1.
+E Discussion on the Exclusion of Metis
+We do not include Metis [26] in our comparative analysis
+primarily due to its architectural constraints. First, the cur-
+rent implementation of the Metis planner requires a uniform
+number of GPUs across all nodes, including heterogeneous
+ones. This constraint is incompatible with many real-world
+heterogeneous scenarios, such as our Heterogeneous Setting
+2 and 3, where enforcing such uniformity would restrict the
+usable GPU count to only 6 instead of the full 12, leading
+to significant throughput degradation. Second, prior evalu-
+ations by Yan et al.[31] have demonstrated that HexiScale
+consistently outperforms Metis, achieving performance im-
+provements of1 .6× to1 .9×. Given that HexiScale already
+represents a state-of-the-art advancement over Metis, we
+focus our comparative analysis on HexiScale.
+
+HARP: Orchestrating Automated Parallel Training on Heterogeneous GPU Clusters EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+Table 11.Hardware specifications of Heterogeneous Setting 1 (BW: Bandwidth).
+Number FP16 Tensor Core GPU Memory Intra-Host BW Inter-Host BW Cross-Cluster BW
+8×A1004 312 TFLOP/S 40 GB 300 GB/s 200 Gbps 1-10 Gbps
+8×V100e4 125 TFLOP/S 32 GB 150 GB/s 200 Gbps 1-10 Gbps

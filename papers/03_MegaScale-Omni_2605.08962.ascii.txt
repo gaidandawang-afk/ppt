@@ -1,0 +1,2666 @@
+MegaScale-Omni: A Hyper-Scale, Workload-Resilient
+System for MultiModal LLM Training in Production
+Chunyu Xue 1,2,,Yangrui Chen 1,Jianyu Jiang 1,Ningxin Zheng 1,Junda Feng 1,
+Jingji Chen 1,Shixiong Zhao 1,Shen Yan 1,Yi Lin 1,Lei Shi 1,Zanbo Wang 1,Lishu Luo 1,
+Faming Wu 1,Haibin Lin 1,Xin Liu 1,Yanghua Peng 1,[dagger],Quan Chen 2,[dagger]
+1ByteDance Seed, 2Shanghai Jiao Tong University
+Work done at ByteDance Seed,[dagger]Corresponding authors
+Abstract
+As the foundational component of versatile AI applications, training an multimodal large language
+model (MLLM) relies on multimodal datasets with dynamic modality mixture proportions and
+sample length distributions. However, existing MLLM systems remain inefficient under dynamic
+workloads, due to statically coupled decisions of resource allocation and model parallelization
+between encoders and the LLM backbone. This paper presents MegaScale-Omni, an industrial-
+grade MLLM training system tailored for dynamic workload adaption and hyper-scale deployment.
+MegaScale-Omni is built upon the training scheme of encoder-LLM multiplexing with three
+key innovations: (1) Decoupled parallelism strategies with long-short sequence parallelism for
+encoders to process variable-length samples, and full-fledged 5D parallelism for the LLM backbone,
+both organized under a communication-efficient parallelization layout. (2) Unified encoder-LLM
+representations for flexible, extensible colocation, and a new paradigm of encoder-LLM joint
+pipeline with workload resilience. (3) Workload balancing techniques via decentralized grouped
+reordering in data loaders and adaptive resharding from encoder to LLM ranks. MegaScale-Omni
+is deployed as the foundation of our in-house large-scale MLLM training tasks with thousands
+of GPUs. Our experimental results demonstrate1.27x-7.57x throughput improvement under
+production-grade dynamic workloads, as compared to four state-of-the-art systems.
+Date:May 12, 2026
+Correspondence:Quan Chen at chen-quan@cs.sjtu.edu.cn, Yanghua Peng at
+pengyanghua.yanghua@bytedance.com
+1 Introduction
+Multimodal large language models (MLLMs) have be-
+come a foundational component for general-purpose
+artificial intelligence. By encoding heterogeneous
+modality data as the input to a large language
+model (LLM), MLLMs extend the capabilities of
+text-based models to additional modalities such as
+image [12], audio [54], and video [31]. These models
+have achieved notable progress across a range of ap-
+plications [4, 16, 17, 34, 45], including content genera-
+tion, embodied intelligence, and visual understanding.
+Architecturally, an MLLM consists of an LLM back-
+bone together with a set of modality-specific encoders,
+decoders, and adapters, as depicted in Figure 1(a).
+The training data of each modality is first processed
+by its corresponding encoder to generate unified em-
+beddings, then concatenated as the input to the LLM
+backbone, as shown in Figure 1(b).
+1
+arXiv:2605.08962v1  [cs.DC]  9 May 2026
+
+(a) General MLLM architecture
+Encoder
+Encoder
+Encoder LLM 
+Backbone Decoder
+Decoder
+In/Out adapters
+(b)  Mul;modal data process example
+Analyze content in
+Image samplesText samples
+What is an MLLM?
+Text Encoder Image E.
+T T T T T T T T I I
+Figure 1Multimodal LLM architecture and data pro-
+cessing.
+Unfortunately, the training efficiency of existing
+MLLM systems remains limited in production en-
+vironments. From our experience with large-scale,
+real-world MLLM training, we identify that the main
+obstacle lies inthe dynamic variation of relative
+workloads between encoders and the LLM back-
+bone throughout training.This dynamism stems
+primarily from two factors: thedynamic modality
+data ratiosand thevariability in multimodal input
+sample lengths.
+Specifically, to attain balanced model capability
+across modalities, MLLM training is typically di-
+vided into multiple phases, each with distinct ratios of
+modality-specific data [2, 5, 16]. Figure 2(a) presents
+a multi-phase training recipe for a Vision-Language
+Model (VLM). The process begins with a pretrain-
+ing phase, where the LLM and Vision Transformer
+(ViT) [12] are separately trained on text and im-
+age data, respectively. Then, in phase P0, adapters
+are trained on image and video data while the LLM
+and ViT remain frozen. In subsequent phases, re-
+searcherscarefullyadjusttheratiosofbothmodalities
+and task domains to balance the model capability
+when training the entire MLLM. Some approaches
+further adapt modality data ratios smoothly through-
+out these phases, such as every one or a few steps,
+while the research community continues to explore
+more dynamic multimodal data mixing strategies.
+Accordingly, the relative workloads of encoders and
+the LLM backbone shift continuously as training
+proceeds.
+In addition, mixing datasets across modalities and
+task domains exacerbates the skewness of sample
+length distribution in training batches. Figure 2(b)
+reports statistics for two datasets with image-text
+pairs. As observed, significant disparities exist not
+only across modalities (e.g., 1K/3.8K for average
+text/image lengths) but also across datasets of the
+same modality (e.g.,2.71x for image length). When
+mixing audio and text datasets, the average difference
+reaches up to17 .6x (Figure 5). Such disparities
+lead to workload imbalance for encoders either across
+modalities or within the same modality, ultimately
+degrading the training efficiency.
+text-32K (52%)
+image (41%)
+video (7%)video (8%)
+image
+(92%)
+video (7%)
+text-512K (35%)
+image (55%)
+video (10%)
+text-128K (45%)
+image (48%)
+Process
+Modality raAo
+Pretraining
+LLM ViT
+Mixed training
+P0 P1 P2 P3
+text
+(100%)
+(a) Dynamic inter-modality proporAons in mulA-phase training
+0 2K 4K 6K8K0.0
+0.5
+1.0CDF
+Sample length (#token)
+DS-A (image)
+DS-A (text)
+DS-B (image)
+DS-B (text)
+(b) Dynamic sample length
+distribuAon in dataset (DS) 
+(c) Throughput of a Megatron-based
+128-GPU task under dynamic workloads 
+OOM
+0.0
+0.2
+0.4
+9:17:35:53:71:9
+2.84x gap
+Image-text raAo
+Token/sec (x1e5) 0.0
+0.2
+0.4
+9:17:35:53:71:9
+2.13x gap
+Image-text raAo
+0.6
+DS-A + text-512K DS-B + text-512K
+image
+(99%)
+video (1%)
+Figure 2Dynamic workloads in hyper-scale MLLM
+training and resulting throughput degradation in existing
+systems.
+Current MLLM training systems fall short in han-
+dling dynamic workloads, as they statically couple
+resource allocation and model parallelization between
+encoders and the LLM backbone. Some frameworks
+(e.g., Megatron-LM [40]) treat encoders as embedding
+layers of the LLM, allocating resources and paralleliz-
+ing the entire MLLM in a unimodal manner using
+strategies such as pipeline parallelism (2.1). Conse-
+quently, when encoder workloads rise, the first LLM
+pipeline stage becomes a compute and memory bottle-
+neck, leading to a2.84x throughput gap and out-of-
+memory (OOM) issues as shown in Figure 2(c). Other
+systems (e.g., DistTrain [55]) statically disaggregate
+encoders and the LLM backbone as two separate mod-
+els, each with fixed, distinct resources and parallelism
+strategies. Such disaggregation suffers from encod-
+ing bottlenecks when encoders are assigned excessive
+workloads, while inducing substantial device bubbles
+when encoders have insufficient samples. Another
+recent work, Optimus [13], decouples resource allo-
+cation and parallelization assuming static workloads,
+generating decisions solely from model information.
+Thus, it optimizes for each specific workload but fails
+to handle dynamic ones.
+Given the above limitations, an efficient system
+should decouple resource allocation and model par-
+allelization, while adapting to dynamic workloads.
+Specifically, by employing decoupled parallelism
+strategies, we can parallelize encoders with higher
+concurrency and more resources, i.e., with larger
+data parallelism (DP) degrees across all GPUs, to
+avoid bottlenecking LLM execution. For the LLM,
+evidently, the ideal choice should be inheriting all
+full-fledged parallelization techniques from unimodal
+training [9, 33, 36]. Meanwhile, by colocating en-
+coders and the LLM across GPUs, we can temporally
+2
+
+orchestrate their execution and reactively adapt their
+elapsed times in response to workload shifts. These
+design considerations constitute the key insight of
+this paper, which we refer to asencoder-LLM multi-
+plexing.
+On top of this training scheme, we buildMegaScale-
+Omni, a MLLM training system for dynamic workload
+adaption and hyper-scale deployment. MegaScale-
+Omni consists of three key innovations to train a
+production-grade MLLM with high efficiency, scala-
+bility, and engineering flexibility.
+ First, MegaScale-Omni decouples parallelization
+between encoders and the LLM backbone with tai-
+lored strategies for variable-length, long-context
+workloads and hyper-scale deployment. For en-
+coders, MegaScale-Omni proposes long-short se-
+quence parallelism, which unifies DP, Ulysses SP,
+and ZeRO2/3 to process variable-length samples
+simultaneously. For the LLM, MegaScale-Omni
+incorporates full-fledged 5D parallelism with a
+communication-efficient layout to mitigate execu-
+tion interference.
+ Second, MegaScale-Omni proposes unified encoder-
+LLM representations to enable flexible, extensible
+colocation across GPU ranks. This is motivated
+by the distinct parallelism strategies and intricate
+data dependencies between encoders and the LLM,
+which prevent simply wrapping encoders as LLM
+layers or nestedly inserting encoder operations into
+LLM codes in codebases. The ideas behind is to
+abstract encoders as anchors to the LLM pipeline,
+while encapsulating complex parallelization and
+communication details. Building on representa-
+tions, MegaScale-Omni proposes a new paradigm
+of encoder-LLM joint pipeline, featuring uniform,
+on-demand encoder insertion to maintain struc-
+tural stability under dynamic workloads.
+ Lastly, MegaScale-Omni proposes multiple tech-
+niques to optimize workload balance under mul-
+timodal data and hyper-scale parallelization. For
+skewed dataset distributions, MegaScale-Omni em-
+ploys grouped reordering in decentralized data load-
+ers to balance workloads across encoders. When
+resharding multimodal embeddings from encoder
+to LLM ranks, MegaScale-Omni balances work-
+loads across LLM ranks and mitigates communica-
+tion stragglers via adaptive sample sharding and
+symmetric dispatching.
+MegaScale-Omni has been deployed as the founda-
+tion for most large-scale MLLM training tasks in
+our company, scaling to thousands of GPUs. Exten-
+sive experiments demonstrate that MegaScale-Omni
+improves training throughput by1.27x-7.57x un-
+der dynamic multimodal workloads across various
+model and hardware scales, compared to four state-
+of-the-art baselines. We also share our practical op-
+erational experience of deploying MegaScale-Omni
+at hyper-scale, including performance analysis, MFU
+optimizations, and solutions to engineering failures.
+2 Background and Motivation
+2.1 Industrial MultiModal Training
+Multimodal large language model (MLLM) has been
+widely trained and deployed as the foundation of AI
+applications, such as GPT-4o [34], Qwen2.5-VL [5],
+and Seedream-3.0 [14].
+Scenarios.Our production environments involve
+three typical MLLM training scenarios. (1)Vision-
+Language[ 7] integrates visual encoders, such as
+ViT [12] for images and VideoSwin [31] for videos,
+with the LLM backbone to generate textual answers.
+(2)Visual Understanding and Generation[29] com-
+prehends visual information and synthesizes images
+from textual prompts via Variational Auto Encoder
+(VAE) [24]. (3)Triple-Modality[ 54] unifies visual, au-
+ditory, and textual modalities using Universal Speech
+Model (USM, for understanding) [54] and Discrete
+Speech Encoder (for generation) [44] to encode audi-
+tory inputs.
+Parallelism Strategies.Large-scale MLLM train-
+ing involves multiple parallelism strategies. (1)Data
+parallelism(DP) partitions the global training batch
+across multiple GPUs, with each replicating model
+parameters and optimizer states. Zero Redundancy
+Optimizer (ZeRO) [37, 57] extends DP by distribut-
+ing model states across GPUs to reduce per-device
+memory footprint. (2)Tensor parallelism(TP) [40]
+splits layer parameters along hidden dimension across
+GPUs for memory and computation reduction. (3)
+Pipeline parallelism(PP) [32, 33] groups layers into
+stages and splits the global batch into multiple micro-
+batches, pipelining stage execution to improve end-to-
+end throughput. (4)Sequence parallelism(SP) splits
+inputs and activations across GPUs along sequence
+dimension to reduce per-device memory footprint
+and computation. It consists of three major variants,
+including Megatron SP [25], Ulysses SP [20], and
+context parallelism (CP) [3]. (5)Expert parallelism
+(EP) is tailored for Mixture-of-Expert (MoE) mod-
+els [38], partitioning experts across GPUs for memory
+reduction and parallel computation.
+3
+
+Image samples
+Text samples
+(b) Intui0ve packing(a) Training data (c) Hybrid packing
+Single-modality sequence
+Global batch
+More imbalance or padding
+
+Mixed-modality sequence
+Uniform max length
+Global batch
+Figure 3MLLM mixed training and hybrid packing.
+Modality ra+o
+Training process
+text32K
+(52%)
+image
+(41%)
+video
+(7%)
+text512K
+(35%)
+image
+(55%)
+video
+(10%)
+Token frac+on
+30%
+23%20%
+11%9%
+text-32K
+32%
+21%
+13%11%6%
+image + video
+code
+zh-en
+subject
+reason.
+influen.
+cap4on
+ground.
+OCR
+video
+interl.
+Token frac+on
+47%
+25%
+13%4%3%
+text-512K
+42%
+18%12%9%7%
+image + video
+book-L
+synth.L
+code-S
+zh-en-S
+subj.-S
+cap4on
+OCR
+video
+ground.
+educate.
+Figure 4Dynamic proportions across modalities and
+top-5 tasks in training recipe.-L/-Sdenote long/short-
+context.
+Mixed Training.Modern large-scale MLLM train-
+ing constructs data batches by mixing multi-source
+datasets across diverse modalities and task domains
+(Figure 3(a)). A common intuition from unimodal
+training is to pack samples of the same modality into
+sequencesand batch those of different modalities, as
+shown in Figure 3(b). This introduces heavy imbal-
+ance or substantial padding between sequences due to
+dynamic relative workloads across modalities (2.2).
+For instance, text samples with longer lengths offer
+less packing opportunities than images. Therefore,
+industrial practice employshybrid packing, allowing
+packing samples across modalities for better align-
+ment. As depicted in Figure 3(c), samples of different
+modalities are packed into sequences of roughly uni-
+form length, then batched into a global batch.
+2.2 Characterizing Dynamic Workloads
+in Production
+Dynamic Inter-Modality Ratios.Figure 4
+shows one of our VLM training tasks with text, im-
+age, and video datasets. Researchers design a multi-
+phase training recipe to schedule dataset processing
+order [5, 8, 16], adjusting the ratio of modalities
+in each phase for distinct objectives, such as long-
+context enhancement with35%text-512K,55%im-
+age, and10%videosamples. Different task domains
+of the same modality also exhibit varying propor-
+tions (e.g.,47%bookv.s.13%codetexts). This
+further shifts the relative workloads across modalities
+due to variable-length samples (e.g.,book-Lyields
+more training tokens thancode-S). Moreover, some
+approaches smoothly adjust modality ratios through-
+out training phases, such as at every one or a few
+0 2K 4K 6K 8K
+0.0
+0.5
+1.0CDF
+Number of tokens
+(a) Image datasets 
+040080012001600
+0.0
+0.5
+1.0
+Number of tokens
+(b) Audio datasets 
+0 10K20K30K40K
+0.0
+0.5
+1.0
+Number of tokens
+(c) Text-only datasets 
+OpenI. (image)
+OpenI. (text)
+RefCO. (image)
+RefCO. (text)
+BytedLong
+BytedShort
+LibriSpeech
+GigaSpeech
+Figure 5Data distributions of image (OpenIm-
+ages [26], RefCOCOg [53]), audio (LibriSpeech [35], Gi-
+gaSpeech [52]), and text (BytedLong, BytedOCR, both
+productionaldatasets)modalities, measuredwithencoded
+sample length.
+steps, which prevents static workload optimization
+within a single phase. As an example, one of our
+triple-modality training tasks initializes the image-
+text mixture ratio to1 : 1for the first 10B tokens,
+then gradually increasing the audio modality ratio to
+reach an image-audio-text mixture of13 : 74 : 13.
+Dynamic Data Distributions.Mixing datasets
+across modalities and task domains exacerbates the
+skewness of sample length distribution, as illustrated
+in Figure 5. For instance, the average sample length
+of OpenImages [26] is 3.8K, while those of Lib-
+riSpeech [35] and BytedLong are 0.34K and 6K,
+respectively. Even within the same modality, Re-
+fCOCOg [53] has an average length of 1.4K, which is
+2.71x shorter than OpenImages. Such disparities in
+sample length lead to workload imbalance across en-
+coders, both between different modalities and within
+the same modality. Specifically, data loaders retrieve
+samples based on a fixed dataset ratio, such as a
+1 : 1ratio in the number of image and text sam-
+ples. By ignoring the skewed data distribution, some
+encoders may be assigned excessively long samples,
+while others process only short ones.
+Dynamism of Modality Computation.Compu-
+tational heterogeneity across different modalities fur-
+ther amplifies the impact from dynamic multimodal
+datasets. We illustrate this using triple-modality
+training as an example, with a sequence length of
+16K, batch size of 32, and image-audio-text ratio of
+4 : 4 : 2. ViT-1B [ 12], USM-2B [54], and LLaMA-
+12B [41] consume14 .7K,4 .54K, and29 .0K TFLOPs,
+respectively, as they comprise distinct computation
+operations (e.g., convolutional layers in USM). This
+heterogeneity further amplifies the variance in compu-
+tation time of different modalities, given that audio
+samples typically have shorter average lengths than
+image samples as illustrated above. Moreover, some
+modality-specific operations also introduce workload
+dynamism. For example, ViT processes images with
+dynamic resolutions [11], generating variable-length
+4
+
+tokens after patchifying via a fixed down-sampling
+strategy (e.g.,3x14x14pixels per token).
+2.3 Encoder-LLM Multiplexing under Dy-
+namic Workloads
+2.3.1 Why Existing Systems are Inefficient?
+Current MLLM training systems fall into two major
+categories. The first is theunimodal-likecategory
+(e.g., Megatron-LM [40], Transformers [49]), which
+prepends encoders to the first LLM pipeline stage
+to replace text embedding layers. Here, the entire
+MLLM is parallelized like a unimodal text-based
+LLM, i.e., sharing the same resources and parallelism
+strategies between encoders and the first stage. While
+intuitive, thisunimodal-likesystemsuffersfromheavy
+compute and memory bottlenecks at the first stage
+when encoder workloads increase (e.g., occupying
+up to30%MLLM TFLOPs from model profiles).
+This degrades training efficiency with up to2.84x
+throughput drop and OOM issues (Figure 2(c)).
+The second category isdisaggregation(e.g.,
+DistMM [18], DistTrain [55]), which statically dis-
+aggregates encoders and the LLM backbone as two
+separate models, each with distinct resources and
+parallelism strategies. However, as the relative work-
+loads between encoders and the LLM shift, such
+static disaggregation undergoes either encoding bot-
+tlenecks that induce LLM pipeline bubbles (when
+encoders handle workloads exceeding their allocated
+resources), or prolonged device idling (when encoders
+lack sufficient samples).
+Another recent MLLM system, Optimus [13], pre-
+vents coupling resource allocation and parallelization
+decisions for encoders and the LLM, yet parallelizing
+models based on static, synthetic workloads instead of
+productional dynamic ones. It synthetizes image-only
+batches with fixed sizes and statically inserts encoder
+computations into LLM bubbles. As workloads shift,
+the optimality of Optimus is broken.
+2.3.2 Opportunities.
+Given limitations of existing systems, we propose a
+new MLLM training scheme -encoder-LLM multi-
+plexing, for industrial MLLM training with workload
+resilience. The key ideas of this scheme include:
+ Decouple MLLM parallelization and employ dis-
+tinct parallelism strategies for encoders and the LLM
+backbone. Specifically, we find that the encoders
+should be parallelized with high concurrency and
+enough resources, such as with data parallelism (DP)
+MLLM Model Parallel Config MM DatasetsUsers
+Model Mul4plexer (4) Workload Balancer (5)
+Decoupled Paralleliza4on (4.1)
+EncodersLong-Short
+Seq Parallel
+Coloca4on Representa4on (4.2)
+Joint Orchestra4on (4.3)
+Data Loading (5.1)
+Grouped Reordering
+Data Reshard (5.2)
+Adap4ve Sharding
+Symmetric Dispatch
+Produc4onal GPU Cluster
+EncodeAnchor
+WL-Resilient Pipeline
+LLMFull-Fledged
+5D Parallel
+Figure 6System architecture of MegaScale-Omni.
+across all GPU ranks, to avoid bottlenecking the LLM
+pipeline. For the LLM, the ideal way is to inherit
+full-fledged parallelization techniques from unimodal
+training, such as virtual pipeline [33] and efficient
+operators [9, 10], to boost LLM-part efficiency.
+ Colocate encoders and the LLM backbone on
+shared resources for workload-resilient joint orchestra-
+tion. Specifically, by deploying both the encoder and
+LLM model states across all available GPU ranks,
+it is possible to temporally schedule the fine-grained
+execution of encoder and LLM computations. In re-
+sponse to relative workload shifts, the proportion of
+their elapsed times could be reactively and dynami-
+cally adapted, thereby avoiding device idling caused
+by insufficient encoder samples or LLM pipeline bub-
+bles.
+3 System Overview
+MegaScale-Omni is a production-grade MLLM train-
+ing system designed for dynamic workload adaption
+while scaling up to thousands of GPUs. Building on
+the encoder-LLM multiplexing scheme as presented in
+2.3.2, it addresses three major challenges to achieve
+efficient system design.
+ Efficient decoupled encoder-LLM parallelization
+under long context and hyper-scale.MegaScale-
+Omni ensures no interference from encoder paral-
+lelization to full-fledged parallelization of the LLM
+backbone. Specifically, it avoids bottlenecking the
+LLM pipeline or complicating pipeline schedules
+with complex data dependencies. Moreover, it ad-
+dresses the inefficiency of static encoder paralleliza-
+tion when handling variable-length samples. For
+instance, using sequence parallelism (SP) is ben-
+eficial for processing long-context samples within
+memory limits; for short-context samples, however,
+sharding with SP is prone to GPU underutilization
+and throughput drops.
+ Flexible encoder-LLM colocation and joint
+5
+
+workload-resilient orchestration.MegaScale-Omni
+addresses the impracticality of colocating encoders
+and the LLM in production environments. With
+distinct parallelism strategies and intricate data
+dependencies, intuitively treating encoders as LLM
+layers and wrapping with unified parallelization
+modules (e.g., PyTorch DDP [27]) is infeasible.
+Nestedly inserting encoder operations into LLM
+pipeline codes is also not allowed, which are shared
+by multiple projects in industrial codebases. More-
+over, MegaScale-Omni proposes principled orches-
+tration that retains structural stability under dy-
+namic workloads, given that naive strategies like
+aggresively inserting encoders into LLM bubbles
+lead to increased bubbles as workloads shift.
+ Efficient encoder-LLM workload balancing dur-
+ing data loading and resharding.MegaScale-
+Omni enhances workload balance across encoders
+whenloadingmultimodaldata. Deployingencoders
+across all ranks exacerbates workload imbalance
+under skewed data distribution, hindering intuitive
+solutions like global sample reordering due to sub-
+stantial communication. Additionally, MegaScale-
+Omni balances computation across LLM ranks and
+communication when resharding data from encoder
+to LLM ranks, as naive strategies such as uniform
+sequence sharding cause compute and communica-
+tion stragglers.
+Architecture.Figure 6 depicts the MegaScale-
+Omni architecture with two main components:Model
+MultiplexerandWorkload Balancer. As the core
+component, the multiplexer decouples encoder-LLM
+parallelization by employing long-short sequence par-
+allelism for encoders and full-fledged 5D parallelism
+for the LLM backbone (4.1). To flexibly colo-
+cate encoders and the LLM across GPU ranks, it
+provides unified model representations by abstract-
+ing encoders as anchors to the LLM pipeline codes
+(4.2). Leveraging the representations, the multi-
+plexer jointly orchestrates encoder-LLM execution
+through a workload-resilient pipeline with uniform,
+on-demand encoder insertion (4.3). To alleviate
+workload imbalance caused by dynamic multimodal
+workloads, the balancer enhances decentralized data
+loaders with grouped reordering and zero redundancy
+filtering techniques (5.1). During data transfer be-
+tween encoder and LLM ranks, the balancer reshards
+embeddings and gradients through adaptive sample
+sharding and symmetric dispatching (5.2).
+(c) Operator execu,on order in LSSP with ZeRO3 (LD: load data)
+(a) Spa,al dividing DP/SP nodes (b) Temporal shiCing between DP/SP
+DP-1 DP-2 DP-3 SP-1
+Distributed data loader
+Sta,c DP-SP node par,,on
+Heavy
+Node
+G1
+G2
+Local reorder
+Timeline
+State shiC
+DP state SP state
+all-to-all
+GPU execu,on Samples
+Global reorder
+CPU
+GPU
+LD (Short)
+A<n QKV All2AllA<nQKV All2All 
+DP state SP state
+AllG. AllG.
+LD (Long) LD (Short)
+Figure 7Long-short sequence parallelism for encoders.
+Each node maintains an instance of parallelized encoders.
+4 Model Parallelization
+In this section, we describe the detailed system design
+of MegaScale-Omni built on encoder-LLM multiplex-
+ing scheme.
+4.1 Decoupled Parallelization
+4.1.1 Long-Short Sequence Parallelism for En-
+coder
+We first introduce the parallelization of modality-
+specific encoders and detail the underlying rationale.
+Long-Short Sequence Parallelism.To effi-
+ciently process variable-length samples, MegaScale-
+Omni proposeslong-short sequence parallelism
+(LSSP), which unifies DP, Ulysses SP, and ZeRO2/3
+strategies for encoder parallelization. As shown in
+Figure 7(a), an intuitive strategy for unification is to
+spatially dividing DP and SP nodes. This method
+statically partitions nodes into two disjoint groups,
+where each group exclusively parallelizes encoders
+using either DP (for short samples) or Ulysses SP
+(for long samples). When encoder workloads shift,
+such as an increase in long samples due to an ele-
+vated proportion of long-context datasets, significant
+workload imbalance arises between DP and SP nodes.
+Instead, MegaScale-Omni designs LSSP to tempo-
+rally shift node states between DP and Ulysses SP
+strategies. As depicted in Figure 7(b), for each micro-
+batch, each node locally reorders samples by length
+and divides them by a length threshold . Sam-
+ples not exceeding  are encoded in the DP state,
+while those longer than  are encoded in the SP
+state with additional all-to-all communication. Since
+DP and Ulysses SP both replicate encoder parame-
+ters across ranks (or sharding with ZeRO2/3), state
+shifting introduces no additional model resharding
+overhead. Figure 7(c) shows the execution break-
+down of LSSP. After loading short and long samples
+6
+
+asynchronously, LSSP all-gathers layer parameters
+(e.g.,QKVweights), computes outputs (e.g.,QKV
+projection), and shifts to the next state. Elapsed
+times of the DP and SP states are reactively adjusted
+in response to dynamic workloads. This method effi-
+ciently balances workloads across GPU ranks without
+cross-node sample reordering.
+Parallelism Selection Rationale.The principles
+of encoder parallelization include high concurrency
+and no interference to the LLM execution. There-
+fore, data parallelism (DP) emerges as the first-class
+citizen because it boosts encoding concurrency with-
+out intensive communication. For long-context sam-
+ples, we adopt Ulysses sequence parallelism (SP) [20]
+alongside DP to shard patchified tokens1 across ranks
+within each DP group. This stems from two major
+reasons. First, for long-context samples (e.g., 512K)
+and medium-sized encoders (e.g., 1B parameters), ac-
+tivations dominate the overall memory consumption.
+Compared to TP that replicates activations across
+GPU ranks, Ulysses SP shards them along sequence
+dimension with SPx memory reduction (SP is the
+Ulysses SP degree). Second, Ulysses SP shows bet-
+ter compatibility and workload balance than other
+SP variants. Compared to Megatron SP, which is
+tightly integrated with TP, Ulysses SP enables flexi-
+ble integration with other parallelism strategies (e.g.,
+ZeRO3). Another SP variant, CP, is prone to work-
+load imbalance due to causal attention masking [48].
+Conversely, Ulysses SP preserves full attention per
+rank with optimal balance by sharding attention
+along head dimension. When scaling to larger en-
+coders, we employ ZeRO2/3 to distribute encoder
+states and parameters, as it is well compatible to both
+DP and Ulysses SP [20]. To prevent P2P deadlock
+risks in hyper-scale deployment and support complex
+LLM pipelines [33, 36], we do not adopt PP for en-
+coder parallelization, as it complicates encoder-LLM
+data dependencies and joint pipeline schedules [13].
+4.1.2 Encoder-LLM Parallelization Layout
+We then introduce the parallelization layout of en-
+coders and the LLM backbone.
+Full-Fledged 5D Parallelism for LLM.To ex-
+ploit highly optimized training techniques [9, 33],
+MegaScale-Omni inherents full-fledged 5D parallelism
+for the LLM backbone, including DP (ZeRO1), TP,
+PP (with diverse schedules), SP, and EP (for MoE).
+Fully Sharded Data Parallel (FSDP) [57] is not se-
+lected as an alternative to TP or PP, as it further
+1Samples are segmented into discrete patches, each as a
+token [12].
+2820124
+DP=2
+24
+25
+26
+27
+16
+17
+18
+19
+8
+9
+10
+11
+TP=2
+PP=4
+CP=2
+0
+1
+2
+3
+01 2 3
+0 1 2 3
+
+
+DP=8
+Parameters or Sequences
+ZeRO=4SP=4
+GPU Cluster
+Model ParallelizaHon
+LLM Encoders
+DP=8
+Modality1
+Modality2
+Heavy intra-node comm 
+LLM stage Encoders
+Colocated
+Light inter-node comm 
+Replicate
+DP group
+iRank i
+4-GPU node
+Node rack
+Figure 8The layout of encoder-LLM parallelization.
+reduces local batch size while introducing constant
+communication overhead of model parameters. As a
+result, when scaling to thousands of GPUs, FSDP is
+prone to communication bottleneck and computation
+underutilization. For sequence parallelism, we mainly
+employ Ulysses for workload balance and ease of use;
+for overlong contexts (e.g., >512K), CP is selected
+because scaling Ulysses SP is limited by the number
+of attention heads (each rank requires at least one
+head [20]).
+Communication-Efficient Layout.To eliminate
+communication congestion between encoders and
+the LLM backbone, for each modality, MegaScale-
+Omniexclusively colocates an encoder with each LLM
+pipeline stage, as shown in Figure 8. In this layout,
+communication-intensive groups such as encoder SP
+and LLM TP are confined intra nodes to exploit high-
+bandwidth links, while being temporally scheduled
+to avoid congestion. Inter-node communication, such
+as P2P operations between encoders and the LLM
+backbone, are jointly scheduled based on their data
+dependencies and pipeline schedules. Notably, LLM
+stages share a homogeneous encoder assignment, e.g.,
+all having two encoders ofModality1andModal-
+ity2, rather than assigningModality1to P P0and
+P P1whileModality2to P P2and P P3. This is for
+workload balancing of encoders across LLM stages,
+given the computational heterogeneity of different
+modalities.
+4.2 Colocation Representation
+In MegaScale-Omni, modality encoders are colocated
+with pipeline stages of the LLM backbone to har-
+ness resource multiplexing. The basic idea is to flex-
+ibly insert encoders into LLM pipeline schedules,
+which reduces engineering complexity compared to
+from-scratch re-implementation, generalizes to di-
+verse pipelines (e.g., 1F1B [32]), and naturally reuses
+existing LLM techniques. Despite the benefits, en-
+coder insertion is non-trivial in industrial practice.
+7
+
+def llm_fw_bw_pipeline_1f1b(step_func):
+# 1. Warmup phase
+for i in range(num_warmups):
+in = recv(src=pp-1) if pp > 0 else data_iter.next()
+pp = get_pipeline_rank()
+out = forward_step(step_func, in, i)
+send(out, dst=pp+1) if pp < P-1 else pass
+# 2. Steady phase
+for i in range(num_remains):
+in = recv(src=pp-1) if pp > 0 else data_iter.next()
+out = forward_step(step_func, in, i+num_warmups)
+out_grad = send_recv(out, pp+1) if pp < P-1 else pass
+in_grad = backward_step(prev_in, prev_out, out_grad)
+in = send_recv(in_grad, pp-1) if pp > 0 else d.next()
+# 3. Drain phase
+for i in range(num_warmups):
+out_grad = recv(src=pp+1) if pp < P-1 else pass
+in_grad = backward_step(prev_in, prev_out, out_grad)
+send(in_grad, dst=pp-1) if pp > 0 else pass
+# SPMD-style
+(a) LLM pipeline implementa,on and schedule
+1234
+123
+12
+11223344
+1
+1
+1
+23
+4
+43
+2
+25
+5
+5
+55
+3
+3
+4
+4
+6
+6
+6
+66
+4
+5
+5
+5
+6
+6
+6PP0
+PP1
+PP2
+PP3
+Warmup Steady Drain
+7
+7
+7
+77
+8
+8
+8
+88
+7
+7
+7
+8
+8
+8
+(b) Nested encoder inser,on
+if (condition_1(pp, i)):
+in = load_data(pp, i)
+out = self.encoders[0].fwd(in)
+send_act_to_pp0(out)
+elif (condition_2(pp, i)):
+out_grad = recv_grad_from_pp0()
+self.encoders[1].bwd(out_grad)
+else:
+...# Other code segments
+Inserted
+Hooked
+(c) Encoder representa,on
+class EncoderAnchor:
+def __init__(self, enc_cls, *cfg):
+Microbatch index
+Encoder
+# Parallelized w. LSSP
+self.encoders = [enc_cls(*cfg)]
+def hook(self, llm_stage, on_fwd):
+def __hook():
+pp, mb_idx = get_position()
+pass,i = pp_schedule[pp,mb_idx]
+if pass == 'fwd':
+in = load_balanced_data()
+out = self.encoders[i].fwd(in)
+async_send(out,dst=0)
+elif pass == 'bwd':
+o_grad = async_recv(src=0)
+self.encoders[i].bwd(o_grad)
+llm_stage.register(__hook,on_fwd)LLM fwd LLM bwd
+5
+Figure 9Illustration of native LLM pipeline codes, nested
+encoder insertion, and unified encoder representation.
+Strawman: Nested Code Insertion.A natural
+way for colocation is to insert encoder operations
+into specified positions of LLM codes in a nested
+manner. However, LLM pipeline follows a "single pro-
+gram, multipledata" (SPMD)paradigmwithcomplex
+schedules [39, 40], as shown in Figure 9(a). Each
+PP rank concurrently executes the same function
+(e.g., llm_fw_bw_pipeline_1f1b()) yet with differ-
+ent data. To precisely insert encoders, additional in-
+formation including "(PP rank, microbatch index)" is
+needed for positioning, such ascondition_1(pp, i)
+in Figure 9(b). This nested insertion makes encoder-
+LLM codes hard to develop, maintain, and optimize.
+Worse still, industrial codebases share the same train-
+ing infrastructure across multiple projects, hindering
+intrusive code modifications to LLM codes.
+Unified Encoder Representation.To address
+the above issues, we present an unified encoder rep-
+resentation that expressesallencoder insertion oper-
+ations while remaining non-intrusive to LLM codes.
+The key idea is todecouple encoder positioning within
+LLM codes from their data flow. For example, in Fig-
+ure 9(a), the encoder computation (red block) is "posi-
+tioned" below the LLMforward_step() in warmup
+phase (red dashed line). From the data perspective,
+this computation processes 5th microbatch between
+LLM 4th forward and 1th backward microbatches
+(red arrow).
+As outlined in Figure 9(c), MegaScale-Omni repre-
+sents encoders as ananchorto the LLM pipeline
+schedule. The EncoderAnchorisinstantiatedbyspec-
+ifying: (1) modality encoder classes to be colocated
+on this PP rank, (2) parallelism configurations such
+as whether to enable ZeRO2/3 or activation offload-
+ing, and (3) data configurations such as patch size
+and maximum sequence length. Below is an example
+with two encoders and ZeRO3 enabled:
+E n c o d e r A n c h o r ([ ViT , USM ] , cfg ( zero3 =
+True ) )
+Instead of intrusively inserting into LLM codes, engi-
+neers only need to hook the anchor to the LLM stage
+in their customizedstep_func(). For example, to
+insert 5-8th and 9-12th encoder microbatches before
+the 5th and 6th LLM forward microbatches across
+PP0-3 (green dashed blocks in Figure 9(a)), the corre-
+sponding anchor is registered as follows (green dashed
+line in the figure):
+anchor . hook ( llm_stage , True ) #
+st ep _f un c ()
+Then, thedataflowofencoderandLLMmicrobatches
+is defined in a JSON-like format:
+{5: (0 , [ -1 ,5]) , 6: (1 , [ -2 ,5]) ,
+...}
+The key denotes the encoder microbatch index, while
+the value (pp, [left,right]) denotes the inser-
+tion before right LLM microbatch (afterleft mi-
+crobatch) on pipeline rankpp. Negative values de-
+note backward microbatches. At runtime, thepp_-
+schedule is exposed to anchors to instruct the next
+encoder microbatch. The data flow must satisfy the
+data dependencies between encoders and the LLM,
+such as positioning 5th encoder microbatch prior to
+that of the LLM.
+4.3 Joint Orchestration
+Uniform Pipeline with Workload Resilience.
+Despite the flexibility enabled by the aforementioned
+representation, aggressively inserting encoders to the
+LLM pipeline would assign more microbatches to
+the later LLM stages, as shown in Figure 10(a).
+When encoder workloads increase, this non-uniform
+insertion disrupts the structure of the original LLM
+pipeline. Specifically, when the encoding time of the
+first stage increases byt, the last stage undergoes a
+delay of( N m
+-1/Nm
+0 )t, where N m
+i denotes the num-
+ber of microbatches for stagei. As a result, LLM
+microbatches, which were closely fitted in the origi-
+nal pipeline, become heavily misaligned (red arrows
+in Figure 10(a)), inducing1.63x bubbles and P2P
+deadlock risk [22, 50].
+To achieve workload resilience, we propose uniformly
+inserting encoders across LLM stages as illustrated in
+Figure 10(b). Specifically, we find that LLM stage la-
+tencies remain relatively stable under workload shifts
+8
+
+(b) Workload-resilient, interleaved-1F1B pipeline(a) Aggresive inser7on in dynamic workloads
+1.63x bubbles
+1
+1
+2 3
+123
+2
+1
+1
+2
+2
+3
+3
+123
+12
+11
+1
+1
+3
+PP0
+PP1
+PP2 2 32 3
+32
+2
+1
+1
+23
+123
+2
+1
+1
+2
+2
+3
+3
+123
+12 3
+1 2 313
+PP0
+PP1
+PP2 2 3
+1
+1
+2
+2
+
+
+Non-uniform scaling
+Encoder expand
+PP0
+PP1
+PP2
+PP3
+1
+3
+2
+4
+1
+1
+1
+1
+3
+2
+4
+5
+6
+7
+8
+234
+234
+1234
+123
+123412
+12341 22
+132
+3
+1
+3
+4
+4
+4
+1
+2
+3
+4
+2
+3
+5
+5
+4
+1
+5
+5
+1
+2
+3
+4
+6 4
+6
+6
+6
+1 2
+3
+7
+7
+7 4
+32
+1
+8
+8
+8
+5
+6
+7
+8
+11
+22
+257 8
+3
+4
+5 4
+36
+5
+6
+74
+55
+6
+6
+5
+7
+7
+67
+8
+8
+6 8
+7 8
+33
+34
+59
+6
+711
+8
+9
+9
+9
+9
+Async send (embeds, DP->CP) Async recv (grads, CP->DP)
+Loop body
+9
+5 1010
+11
+1212
+On-demand inser7on
+Uniform scaling
+Stable
+Encoder1
+Encoder2
+LLM stages
+Balance group
+Stable to loads
+Scaled to loads
+Figure 10Illustration of workload-resilient encoder-LLM pipeline schedules under dynamic workloads.
+(blue dashed block in the figure), owning to the uni-
+form sequence length used in hybrid packing. Con-
+versely, given workload balance across encoders, their
+latencies scale uniformly up or down under shifting
+workloads (red dashed block), retaining structural
+stability to avoid interfering with LLM execution.
+On-Demand Encoder Insertion.To uniformly
+insert encoders, an intuitive way is to compute all en-
+coder forward microbatches before the begin of LLM
+pipeline, while all backward ones after its completion.
+While having no interference to the LLM pipeline
+execution, this approach poses significant memory
+pressure on GPU or host storage (if offloading is en-
+abled), causing contention with other memory-bound
+operations such as multi-source data loaders (7.4).
+In addition, temporally "isolating" encoders and the
+LLM abandons opportunities for fine-grained over-
+lap, such as overlapping encoder data loading and
+parameter all-gather with LLM stage computations.
+Therefore, we propose on-demand inserting encoders
+before needed, as shown in Figure 10(b). For ex-
+ample, PP0 computes 5th microbatch for bothEn-
+coder1andEncoder2exactly before the output is
+needed by the LLM computation. Other stages (PP1-
+3) concurrently compute subsequent microbatches
+and asynchronously send to PP0. This reduces peak
+memory footprint of encoder activations by comput-
+ing backward early and reclaiming memory after it,
+while overlapping encoder communication with the
+LLM. Notably, on-demand insertion has impact on
+sample reordering in data loaders (5.1). The more
+microbatches computed in the balance group consecu-
+tively, the higher balancing efficiency achieved across
+encoders because the balancer have more available
+samples and thus larger reordering space.
+5 Workload Balancing
+The efficiency of encoder-LLM multiplexing is closely
+impacted by workload balancing performance of
+MegaScale-Omni. We therefore introduce dedicated
+techniques to address workload imbalance arising
+from dynamic workloads.
+5.1 Balancing Encoder Data Loading
+Decentralized Grouped Reordering.Prior
+works such as DistTrain [55] and DynaPipe [22]
+rely on global reordering to balance training sam-
+ples across microbatches, since they adopt central-
+ized data loaders on the first pipeline stage. In con-
+trast, MegaScale-Omni distributes encoders across
+all pipeline stages (i.e., all GPU ranks), making cen-
+tralized data loader prone to limited storage read
+concurrency and high overhead from large-scale dis-
+patching to all GPU ranks. To address this, we
+employdecentralizeddata loaders to enhance data
+loading concurrency, in which each worker reads dif-
+ferent parts of data simultaneously. This design also
+alleviates the host memory contention with activation
+offloading. However, global reordering becomes infea-
+sible due to the costly cross-node and even cross-rack
+communication, as well as the risk of all-to-all hangs.
+To reconcile workload balancing and overhead, we
+proposedecentralized grouped reordering, which di-
+vides GPU ranks into reordering groups based on
+the network locality, as illustrated in Figure 11. In
+each group, we first initiate a metadata all-gather
+operation to exchange data size information. Then,
+we reorder modality samples using the Karp algo-
+rithm [6] and redistribute data via an all-to-all oper-
+ation. This technique incurs no negative convergence
+impact for three reasons. First, encoder data loading
+follows the principle of independent and identically
+distributed (i.i.d.) sampling, while sample reordering
+across DP replicas remains equivalent to no reorder-
+ing after gradient synchronization. Second, encoder
+outputs are restored to the original distribution of
+data loaders before organized as LLM inputs. Lastly,
+after the LLM backward pass, gradients undergo a
+post-reorder step to restore the original distribution.
+Zero Redundancy Filtering.To alleviate I/O
+bandwidth congestion of remote storage, industrial
+practice only loads data to the first TP rank of PP0
+and then locally broadcasts to other TP ranks [56].
+However, since encoders partially compute micro-
+batches of the same batch, in MegaScale-Omni, each
+stage should first load the entire batch and then shard
+9
+
+G2G1 G4G3 G6G5 G7 G8
+{5,4,3,2}{6,7,5,6}{3,4,3,2}{5,4,5,7} {3,4,3,2}{6,7,8,6}{5,4,5,4}{3,4,3,7}
+{7,5,3,3}{7,5,4,2}{6,5,4,3}{6,5,4,2} {8,4,4,3}{7,5,3,3}{7,5,4,3}{6,6,4,2}
+Metadata
+All-Gather
+Intra-Group Reorder Intra-Group Reorder
+G2G1 G4G3 G6G5 G7 G8
+Data
+All-to-All
+D1 D2 D3 D4 D5 D6 D7 D8
+GPU rankG1
+Modality
+sample
+Reordering
+group
+{x,x,x}Metadata
+AllGather
+AlltoAll
+D1Decentral
+dataloader
+Figure 11Decentralized grouped reordering workflow. 8
+GPUs with the group size of 4, the microbatch size is 4.
+it based on PP ranks. This results in redundant data
+transfers and memory footprint in both remote I/O
+and TP broadcast. To mitigate data redundancy, we
+integrate a filter to remote data loaders, leveraging
+metadata (e.g., PP world size, batch size) to prefetch
+data to be consumed by each stage. While effec-
+tive, the zero redundancy loaders cannot be check-
+pointed and resumed as usual. This is because vanilla
+checkpointing functions only store loader states of
+TP0+PP0 [43], which are incomplete after filtered.
+We address this by maintaining a data buffer on
+DP0 to track pre-filtered data. In each checkpoint-
+ing, __getstate__() fetches complete pre-filtered
+data and stores instate_dict; upon resumption,__-
+setstate__()function reloads the data and re-filters
+to ensure consistency with the original execution flow.
+5.2 Balancing Encoder-LLM Data Re-
+sharding
+Since encoders and the LLM backbone are paral-
+lelized with different strategies, it is necessary to
+reshardembeddings for communication. An intuition
+is to first shard embeddings on each encoder rank,
+then route each shard to its destination rank on LLM
+PP0. This approach requires complex global all-to-
+all rank mapping between encoder and LLM ranks.
+Instead, we propose "send-then-reshard" strategy for
+better code maintainability. The encoder outputs of
+each PP stage are asynchronously sended to PP0,
+then resharded by adaptive sharding and symmetric
+dispatching.
+Adaptive Sample Sharding.To balance data
+resharding with variable-length samples, we employ
+adaptive sharding strategies based on the SP vari-
+ant used for LLM parallelization. (1) For Ulysses
+SP (Figure 12(a)), we uniformly shard data along
+sequence dimension, as Ulysses restores the full se-
+quence dimension before attention. (2) For context
+parallelism (CP, Figure 12(b)), sharding data along
+sequence dimension leads to imbalanced attention
+(a) Balance for LLM Ulysses SP
+Encoder rank 1 Encoder rank 2
+All-Reduce
+GPU 1 GPU 2
+LLM CP rank 1 LLM CP rank 2
+Sharding
+ShardingImages Texts Audios Reduce buer
+(b) Balance for LLM CP
+Encoder rank 1 Encoder rank 2
+Sharding &
+GPU 1 GPU 2
+LLM SP rank 1 LLM SP rank 2
+All-to-All
+Figure 12Balancing encoder-LLM resharding for triple-
+modality. Encoder and LLM ranks are colocated on 2
+GPUs.
+across LLM CP ranks, while intra-sample sharding
+with fixed CP degree causes redundant communica-
+tion for short samples [15, 48]. We thus only shard
+long samples (e.g.,ImageandTextin the figure)
+and integrate hybrid data parallelism [15] to process
+sharded samples with CP and unsharded ones with
+DP.
+Symmetric Dispatching.After sharding, we dis-
+patch the sharded embeddings to LLM ranks under
+the principle ofsymmetry. As shown in Figure 12(a),
+we use a symmetric all-to-all operation for Ulysses
+SP to reduce memory footprint (4.1.1), given that
+the data on each encoder rank is uniformly sharded.
+For CP, however, all-to-all operations become asym-
+metric due to intra-sample sharding, which further
+leads to complex rank mapping and communication
+bottleneck from imbalanced data dispatching. We
+therefore use an all-reduce operation with recycled
+memory buffer to aggregate samples on each LLM
+CP rank, then sharding and merging tokens as usual
+(Figure 12(b)).
+6 Implementation and Optimizations
+MegaScale-Omni is built on Megatron-LM [40] and
+has been integrated to our in-house codebase as the
+foundation of most large-scale MLLM training tasks
+in our company.
+Parallelism Tuning.When scaling to thousands
+of GPUs, directly determining the optimal parallelism
+configurations for encoders and the LLM backbone is
+non-trivial. Manual tuning remains cost-ineffective,
+not only in terms of economic overhead but also in
+engineering time. To efficiently identify the opti-
+mal configurations, we perform parallelism tuning
+on a "scaled-down" proxy cluster that mimics the
+original hyper-scale cluster. This proxy cluster pro-
+portionately reduces the DP degrees of encoders and
+LLM, the number of GPUs, and the global batch size.
+It preserves the same optimal configuration as the
+10
+
+original cluster, since all DP workers share identical
+execution schedules and operators.
+Selective Activation Offloading.MegaScale-
+Omni selectively unifies activation offloading and
+recomputation with distinct strategies for the LLM
+and encoder parts. For the LLM, we implement
+chunk-level overlap in virtual pipeline for compu-
+tation and communication, using separate CUDA
+streams for D2H/H2D copies [15]. Open-source
+Megatron-LM [40], however, only supports vanilla
+CPU offloading without conjunction with pipeline or
+recomputation.
+For the encoder, we overlap offloading communica-
+tion with layer computation in a layer-wise man-
+ner because of its non-pipeline parallelization. The
+choice between offloading and recomputation is made
+at the operator granularity, since encoder operators
+are typically smaller than those of the LLM, which
+makes solely offloading hard to perfectly overlap with
+computation. Accordingly, we selectively recompute
+memory-intensive operators (e.g., core attention) and
+only offload compute-intensive operators (e.g., MLP
+projection). To achieve zero activation residency on
+GPUs, we further offload the persistent input activa-
+tions required for recomputation in each transformer
+layer.
+Efficient Operators.MegaScale-Omni incorpo-
+rates advanced operator-level optimizations to further
+enhance computation and communication efficiency.
+For attention layers, we adopt FlashAttention2 [10] to
+improveworkloadpartitioningforlong-contextinputs.
+For dense layers, we reduce communication overhead
+using Flux [9], which fuses GEMM operations with
+all-gather and reduce-scatter collectives in tensor par-
+allelism into large kernels for fine-grained overlap.
+In addition, MegaScale-Omni enables communica-
+tion overlap between encoder and LLM microbatches.
+Specifically, LLM gradient synchronization is over-
+lapped with encoder computations, while encoder
+data loading and parameter all-gather are overlapped
+with LLM computations.
+7 Evaluation
+7.1 Experimental Setup
+Testbeds.All experiments are conducted on two
+clusters:
+(1) Cluster-A: A cluster with512GPUs. Each node
+has 8 GPUs, 1.8TB memory, 88 vCPUs, and
+NVLink connection between GPUs. All nodes are
+connected via 8*400 Infiniband (RDMA) network.
+Table 1Models and workloads mainly used in evaluation.
+Name Encoder LLM Batch Size Seq-Len
+Workload-AViT1B LLaMA12B 32 16384
+Workload-BViT2.4B LLaMA70B 64 16384
+Workload-CViT10B LLaMA70B 128 8192
+Workload-DViT10B GPT175B 256 8192
+We employ this cluster to evaluate MegaScale-
+Omni against other baselines and conduct abla-
+tion studies.
+(2) Cluster-B: A hyper-scale productional cluster
+withthousands ofGPUs. Detailed specifica-
+tions are hidden due to business and confidential
+requirements of our company.
+Models and Workloads.We evaluate MegaScale-
+Omni mainly using vision-language models (VLMs),
+with variously sized ViTs as image encoder and LLa-
+MA/GPT as the LLM backbone, as detailed in Ta-
+ble 1. For both MegaScale-Omni and baselines, Par-
+allelism tuning is employed under each workload to
+locate near-optimal configurations. We further evalu-
+ate system performance under triple-modality work-
+loads by additionally employing USM as the audio
+encoder. We set the maximum sequence length to
+16K for hybrid packing, while reducing it to 8K for
+Workload-C/DtoavoidoverlylargeOOMproportions
+for the baselines. For VLM experiments, we use two
+open-source visual datasets (OpenImages [26], Ref-
+COCOg [53]) and one productional textual dataset
+(BytedLong with document length of up to 512K).
+We use industrial-grade multi-source data loaders to
+load multimodal data in a streaming manner.
+Baselines.We compare MegaScale-Omni with four
+state-of-the-art systems:
+(1)Megatron-LM[ 40] is a widely-used, large-scale
+trainingsystemwithvariousparallelismstrategies,
+supporting MLLM training by treating encoders
+as the embedding layers of the first LLM pipeline
+stage.
+(2)Megatron-Distis a Megatron-based system en-
+hanced with encoder-LLM disaggregation [55], as
+the original system is closed-source. It treats en-
+coders as the first pipeline stage and the LLM
+backbone as other stages with distinct resources
+and parallelism strategies.
+(3)AutoParallelis a 3D parallelization system for
+MLLMs built on Alpa [58]. It treats encoders as
+embedding layers of the LLM, while featuring au-
+tomated pipeline construction to address pipeline
+imbalance. Due to lacking vision-language bench-
+11
+
+Megatron-LM MegaScale-OmniMegatron-Dist AutoParallel Op7mus
+Thr. (token/sec)
+9:1 7:3 5:5 3:7 1:9
+Image-text ra7o
+0.0
+0.5
+1.0
+1.5
+x1e5
+1.54x1.49x1.32x1.27x
+1.37x
+OOM
+(a) Workload-A (64-GPU) (b) Workload-B (128-GPU) (c) Workload-C (256-GPU) (d) Workload-D (512-GPU)
+0.0
+0.2
+0.4
+0.6
+0.8
+9:1 7:3 5:5 3:7 1:9
+Image-text ra7o
+x1e5
+1.65x1.44x1.48x1.40x
+3.30x
+0.0
+0.1
+0.2
+0.3
+0.4
+9:1 7:3 5:5 3:7 1:9
+Image-text ra7o
+x1e5
+0.5
+1.49x
+1.20x1.39x1.48x7.57x
+0.0
+0.2
+0.4
+9:1 7:3 5:5 3:7 1:9
+Image-text ra7o
+x1e5
+0.6 1.47x1.37x1.81x1.98x
+OOM
+Figure 13Training throughput (number of processed tokens per second) acrossWorkload-A/B/C/Dand image-text
+mixture ratios, with fixed sequence length of 16K/8K. Missing bars indicate OOM issues occur in the specified
+configurations.
+Megatron-LM MegaScale-OmniMegatron-Dist AutoParallel Op7mus
+(a) Sequence length = 16384
+Thr. (token/sec)9:1 7:3 5:5 1:9
+Image-text ra7o
+0.0
+0.4
+0.8
+x1e5
+3:7
+(b) Sequence length = 32768
+Thr. (token/sec)9:1 7:3 5:5 1:90.0
+0.4
+0.8
+x1e5
+3:7
+OOM
+6.88x 1.63x 1.37x 1.50x
+OOM OOM
+4.72x 1.69x 1.34x
+Figure 14Training throughput ofWorkload-Cand 256
+GPUs with sequence length scaling to 16K and 32K.
+marks, we implement VLMs based on Transform-
+ers Flax [49]. We pre-generate parallelization
+plans to bypass its labor-intensive searching.
+(4)Optimus[ 13] is a state-of-the-art MLLM training
+system that colocates encoders and the LLM with
+distinct parallelization for static workloads. It
+features fixed encoder-LLM 3D parallelization and
+multi-tiered bubble scheduling (for DP, TP, and
+PP) to reduce bubbles.
+7.2 End-to-End Performance
+We evaluate the end-to-end training efficiency of
+MegaScale-Omni across various performance met-
+rics, usingCluster-Awith 512 GPUs andWorkload-
+A/B/C/Din Table 1.
+Throughput over Training Scales and Mixture
+Ratios.Figure 13 compares the training through-
+put of MegaScale-Omni and four baselines across
+different workloads and image-text mixture ratios
+under scales of 64 to 512 GPUs.
+As observed, MegaScale-Omni consistently outper-
+forms all baselines across different training scales and
+image-text sample mixing ratios. Compared to the
+strongest baseline, MegaScale-Omni improves train-
+ing throughput by up to1.54x,3 .30x,7 .57x, and
+1.98x across 64, 128, 256, and 512 GPUs, respec-
+tively. The improvement on 512 GPUs is relatively
+moderate because all baselines suffer from OOM at
+the9 : 1mixing ratio. Across all workloads and hard-
+ware scales, the benefits of MegaScale-Omni grow
+increasingly significant as the ratio of image sam-
+ples increases, with improvements reaching up to
+5.08x. These results align with our expectations, as
+the encoder-LLM multiplexing scheme, which is the
+core design of MegaScale-Omni, targets both work-
+load resilience and strong scalability. In contrast,
+Megatron-LM and Megatron-Dist confront degraded
+performance with up to6.05x throughput drops and
+OOM issues, due to either the PP0 bottleneck or
+statically allocated encoder resources. By compari-
+son, Alpa and Optimus remain more stable when the
+image-text ratio grows, because of their ability to ad-
+just pipeline stage partitions (thereby alleviating the
+PP0 bottleneck) and colocate encoders across LLM
+ranks (thereby improving encoding concurrency).
+Scaling with Sequence Lengths.Figure 14 fur-
+ther illustrates the throughput of MegaScale-Omni on
+Workload-Cand 256 GPUs when scaling to longer se-
+quence lengths. It is observed that MegaScale-Omni
+still remains stable performance and outperforms
+baselines by up to6.88x and4 ..72x under sequence
+length of 16K and 32K, respectively. This arises from
+two main reasons. First, MegaScale-Omni employs
+long-shortsequenceparallelismtoparallelizeencoders
+across all GPU ranks, efficiently processing long-
+context image samples. Second, MegaScale-Omni
+balances compute workloads across ranks for both en-
+coders and the LLM backbone via grouped reordering
+and adaptive resharding, thereby avoiding stragglers
+when computing more image and text samples within
+longer sequences. Other baselines, instead, underper-
+form due to either memory pressure on limited GPU
+ranks or lacking sequence parallelism support for en-
+coders or even the LLM backbone. In our training
+practice with thousands of GPUs, MegaScale-Omni
+12
+
+Image-text ra+o
+9:17:35:53:71:920
+40
+60
+80Memory usage (GB)
+(a) First pipeline stage (bo#leneck)
+OOM
+Image-text ra+o
+9:17:35:53:71:926
+28
+32Memory usage (GB)
+(b) Last pipeline stage
+OOM
+Megatron+Ooad Megatron-Dist+Ooad AutoParallel+Recomp.
+30
+MegaScale-OmniOp+mus+Recomp.
+60
+Figure 15Memory ofWorkload-Band 128 GPUs across
+mixtures, with sequence length of 16K and PP degree of
+4.
+Megatron Megatron-Dist MegaScale-Omni
+(b) Scaling with sequence lengths
+4K8K12K16K20K24K28K32K
+0
+10
+20
+30
+40MFU (%)
+OOM
+(a) Scaling with image-text raEos
+0
+10
+20
+30
+40MFU (%)
+9:17:35:53:79:1
+OOM
+23.0%18.8%14.7%11.6%10.7%
+Figure 16MFU ofWorkload-Band 128 GPUs (a) across
+mixture ratios with sequence length of 16K, and (b) across
+sequence lengths with image-text mixture ratio of7 : 3.
+efficiently scales to sequence lengths of up to 512K,
+enhancing the model capability under long-context
+multimodal data.
+Memory Footprint over Mixture Ratios.We
+study the memory consumption of MegaScale-Omni
+and other baselines over different proportions of im-
+age and text samples. Figure 15(a) and (b) show
+the memory of the first and last pipeline stages, re-
+spectively. The first stage is typically the bottleneck
+becauseitstoresthelargestnumberofactivations[ 28].
+For MegaScale-Omni and baselines, all memory op-
+timizations are enabled. As observed, for the first
+stage, Megatron-LM consumes the most memory (up
+to68 .1GB) as all encoders are prepended to PP0;
+Optimus, Alpa, and DistTrain exhibit moderate mem-
+ory footprint yet increased as the image-text ratio
+grows (up to1.75x). MegaScale-Omni consistently
+consumes less memory by up to2.21x through dis-
+tributing encoder activations across all GPU ranks
+and selectively offloading/recomputing encoder and
+LLM activations. For the last stage, MegaScale-
+Omni consumes more memory than Megatron-LM
+and Megatron-Dist. This is reasonable because it
+colocates encoders on this stage, whereas the two
+baselines only execute LLM computation on it.
+MFU over Dynamic Workloads.Figure 16
+presents the MFU scaling of MegaScale-Omni and
+baselines across different image-text mixture ratios
+Megatron-LM Megatron-Dist MegaScale-Omni
+Thr. (token/sec)
+1:1:82:2:63:3:44:4:2
+0.1
+0.2
+x1e5
+Image-audio-text raGo
+(a) Scaling image and audio
+1:1:83:1:65:1:47:1:2
+0.1
+0.4
+x1e5
+Image-audio-text raGo
+1:1:81:3:61:5:41:7:2
+0.1
+0.4
+x1e5
+Image-audio-text raGo
+(b) Scaling Image (c) Scaling audio
+0.3
+0.4 1.72x1.28x1.38x1.58x
+0.2
+0.3
+1.28x1.46x1.72x2.01x
+0.2
+0.3
+1.28x
+1.45x1.40x1.37x
+Figure 17Triple modality experiments ofWorkload-B
+and 128 GPUs with three scaling strategies.
+and maximum sequence lengths. As illustrated in
+Figure 16(a), MegaScale-Omni improves up to23.0%
+MFU against baselines across mixtures, while remain-
+ing stable as encoder workloads shift. When fixing
+the mixture ratio as7 : 3and shifting the sequence
+length in Figure 16(b), MegaScale-Omni exhibits the
+greatest scaling potential by increasing MFU from
+17.0%to38 .2%. Notably, all results are measured in
+production environments with dynamic multimodal
+workloads, rather than on static synthetized inputs.
+This setting poses substantial challenges for MFU im-
+provement, as evidenced by a17%MFU gap between
+real and synthetized workloads in MegaScale-Omni.
+Triple-Modality Experiments.We further eval-
+uate the training performance of MegaScale-Omni
+under dynamic triple-modality workloads. As shown
+in Figure 17, MegaScale-Omni consistently outper-
+forms Megatron-LM and Megatron-Dist with up to
+2.01x higher throughput over different image-audio-
+text mixture ratios. It is observed that when scal-
+ing up the proportion of image and audio samples,
+MegaScale-Omni remains resilient to increased en-
+coder workloads, whereas the baselines suffer from
+throughput degradation of up to41 .5%. This is
+attributed to not only the workload-resilient encoder-
+LLM pipeline but also the efficient optimizations
+to balance image and audio workloads across GPU
+ranks.
+7.3 Ablation Studies
+Performance Breakdown.To understand how
+each optimization contributes to the overall per-
+formance, we present the speedup breakdown of
+MegaScale-Omni in Figure 18. As observed, disabling
+encoder-LLM multiplexing by prepending encoders
+as the LLM layers has the most significant impact on
+training efficiency, causing throughput degradations
+of60 .6%and52 .9%forWorkload-AandWorkload-B,
+respectively. This demonstrates the pivotal status
+of the multplexing scheme, including decoupled par-
+allelization and joint pipeline. Another dominant
+optimization is the workload balancing in both data
+13
+
+Thr. (token/sec)0.0
+0.5
+1.0
+x1e5
+(a) Workload-A (64-GPU)
+Thr. (token/sec)0.0
+0.4
+0.8
+x1e5
+(b) Workload-B (128-GPU)
+-60.6%-50.7%
+-18.0% -9.9%
+-52.9%-45.9%
+-18.1% -18.8%
+-18.7% -16.3%
+w/o mul?plex w/o WL-balance w/o LSSP w/o tuning
+MegaScale-Omniw/o ooading w/o OP-overlap
+-9.69% -11.6%
+Figure 18Performance breakdown onWorkload-A/B
+with image-text ratio of7 : 3and sequence length of 16K.
+Megatron-LM MegaScale-OmniMegatron-Dist
+PP=DP=4,
+TP=8,VPP=1
+PP=DP=4,
+TP=8,VPP=0
+PP=TP=8,
+DP=2,VPP=1
+OOM
+PP=DP=4,
+TP=8,VPP=1,
+w/o. ooad
+PP=DP=4,
+TP=8,VPP=1,
+ViT FSDP
+0.0
+0.1
+0.2
+0.3
+0.4
+x1e5Thr. (token/sec)
+1.00x
+1.19x
+1.43x
+0.85x
+1.19x
+1.39x
+1.14x
+0.70x
+1.44x
+1.22x
+0.96x
+1.28x
+0.83x0.72x
+Figure 19Performance of encoder-LLM multiplexing for
+Workload-Band 128 GPUs across parallelism strategies,
+with image-text ratio of7 : 3and sequence length of 16K.
+loading and resharding, asw/o WL-balance under-
+mines throughput by50.7%and45 .9%. This stems
+from severe workload imbalance in both encoder and
+LLM computations, which is caused by skewed data
+distributions in multimodal datasets. Moreover, dis-
+abling long-short sequence parallelism for encoders
+leads to throughput degradation of up to18.7%, since
+encoders suffer from imbalanced computation across
+ranks. For other optimizations, disabling parallelism
+tuning, overlap in selective activation offloading, and
+overlap in efficient operators leads to throughput
+degradations of18 .1%,16 .3%, and18 .8%, respec-
+tively.
+Robustness of Multiplexing.To study the ro-
+bustness of encoder-LLM multiplexing over paral-
+lelism configurations, we exclusively evaluate the
+multiplexer by disabling other optimizations of
+MegaScale-Omni. As shown in Figure 19, MegaScale-
+Omni consistently outperforms Megatron-LM and
+Megatron-Dist across different parallelism strategies
+with up to1 .64x throughput improvements. The
+comparisons span multiple dimensions, including dis-
+abling virtual pipeline (#VPP layers per stage), enlarg-
+ing PP degrees, disabling activation offloading, and
+employing FSDP for ViT. These results demonstrate
+that benefits of MegaScale-Omni originate from its
+advanced architectural design, rather than expert-
+tuned parallelism strategies.
+Workload Balance and Overhead Analysis.
+We further delve into the performance of workload
+balancing optimizations by studying the "efficiency-
+overhead" tradeoff in grouped data reordering. Fig-
+128 64 32 16 8 4 21 (no bala.)0.3
+0.4
+0.5
+0.6
+Reordering group size
+Thr. (token/sec) 0
+200
+400
+600
+800
+Overhead (ms)
+1.00x1.04x
+1.25x1.27x
+1.28x1.30x1.33x
+Throughput
+Overhead
+1.13x
+Figure 20Throughput and overhead tradeoff with
+Workload-Band 128 GPUs across reordering group sizes.
+ure 20 shows the throughput and communication
+overhead of MegaScale-Omni across different reorder-
+ing group sizes. As observed, a larger reordering
+group enhances training throughput by up to1.33x
+yet causes higher overhead for data all-to-all opera-
+tions (738ms for size 128), with the effect of dimin-
+ishing returns existed when continuously enlarging
+the group.
+7.4 Hyper-Scale Training Experience
+In this subsection, we present the operational and en-
+gineering experience of training our in-house MLLMs
+using MegaScale-Omni inCluster-Bwith thousands
+of GPUs.
+Performance Analysis.Figure 21 presents the
+throughput and loss results of our MLLM training
+task. As observed, MegaScale-Omni remains gen-
+erally stable under multimodal workloads with the
+average training throughput of about 8M tokens per
+second. Over the process, MegaScale-Omni under-
+went training restarts of 59 times, most of which were
+automatically recovered from hardware and software
+faults. Experts also employed periodic tensor checks
+to ensure stable convergence, initially for all commu-
+nication tensors yet significantly affects throughput
+(second black edged block). In later steps, we only
+checked output tensors of encoders, which mitigated
+throughput degradation. As shown in Figure 21(b),
+we observed transient loss spikes for ViT due to the
+large learning rate used in early steps. Simply reduc-
+ing learning rate mitigated these spikes yet degraded
+final model quality. We thus manually restarted
+the training to bypass loss anomalies in early steps;
+whereas in later steps, loss spikes recovered automat-
+ically in most cases.
+MFU Optimizations.We have made significant
+efforts to enhance the MFU performance of MLLM
+training. One of our encountered problems is the
+network interference between non-training commu-
+nication operations (e.g., all-gather operations in
+multi-source token counter for modality ratio con-
+trol) and model DP all-gather operations used in
+the distributed optimizer [23, 40]. This results in
+14
+
+(a) End-to-end training throughput
+0 20K 40K 60K 80K100K
+Steps
+0
+2
+4
+6
+8Thr. (M token/sec)
+(b) Training loss curve
+Training restarts
+Training init
+Check
+0 20K40K60K80K100K
+Steps
+0.8
+0.9
+1.0
+1.1
+1.2Loss
+Loss anomaly
+Figure 21Performance of hyper-scale MLLM training in
+our production environments with thousands of GPUs.
+a training delay of about150ms and throughput
+drop of2 .2%. Intuitive approaches such as reducing
+counter frequency or using a separate process group
+for non-training communication either cause inaccu-
+rate metric collection or increase risks of communi-
+cation hangs. Therefore, our solution is to relocate
+related code segments to the end of pipeline functions,
+which overlaps the counter all-gather (between DP
+groups) with encoder backward computation (within
+each DP group).
+Another optimization is employing the "forward-then-
+backward" pipeline [19] to trade memory for less
+bubbles in 512K-length MLLM training. Due to the
+sample length variability in multimodal workloads,
+some microbatches may be assigned overly long sam-
+ples with much longer processing time [48], while
+others consist mostly of short ones. Such heterogene-
+ity introduces substantial internal bubbles in warmup
+and drain phases of 1F1B-like pipeline. This is be-
+cause, after issuing a number of microbatches equal
+to the pipeline degree, the first stage must wait un-
+til the first microbatch completes on the last stage.
+We therefore took another route by using "forward-
+then-backward" pipeline to issue all microbatches in
+warmup and drain phases to fill bubbles, while re-
+ducing memory with more selective offloading and
+recomputation (6). As a result, we significantly im-
+proved MFU and saved about2/3GPU hours for our
+training task.
+Data Loader Problems.We have in-depth ana-
+lyzed the fault records of multi-source data loaders
+used in training. The first problem is the host mem-
+ory contention between memory offloading and multi-
+process data loading. While the activation offload-
+ing in MegaScale-Omni reduces GPU memory foot-
+print and overlaps communication, we observe non-
+negligible host memory fragmentation that degrades
+memory access efficiency. Moreover, distributed data
+loaders typically employ multiple workers to alleviate
+data loading bottleneck, binding each to a NUMA
+node for fast memory access. To alleviate contention,
+we employed parallel data loading across PP ranks
+(5.1), enabled cross-NUMA node memory access un-
+der high pressure, and selectively adjusted offloading
+plans based on fine-grained memory monitoring.
+The second problem is the existance of loader state
+saving stragglers. Under 512K-length multimodal
+workloads, the overhead of saving loader states ran-
+domly fluctuates from 6 to 20 minutes, where the
+slowest straggler slowdowns the entire training pro-
+cess. We therefore employed asynchronous loader
+state snapshot with ahead-of-time state preparation,
+reducing the overhead to about 800ms.
+Communication and Checkpointing Anoma-
+lies.We have observed that all-to-all and P2P
+primitives became unstable and prone to communi-
+cation hangs when the group size exceeded 512. This
+arises from over-sharded send and receive tensors
+for medium-size operations during data transmission.
+Due to the vulnerability of naive P2P communica-
+tion used to transfer sharded, flattened 1D tensors
+across ranks, we encountered random checkpoint sav-
+ing hangs in hyper-scale training. To address this
+issue, we adopted non-P2P operations to save check-
+points by restructuring N-D sharded tensors through
+offset and length-based indexing. Moreover, the first-
+time checkpointing overhead after restart reached
+about 15 minutes [43], which became non-negligible
+under frequent training restarts. To eliminate this,
+we employed a persistent saving plan cache for all
+checkpoints in HDFS when model parallelization re-
+mains unchanged.
+8 Related Work
+Large Model Training Framworks.A lot of ef-
+forts have been dedicated to improving the training
+efficiency of large models. Megatron-LM [40], Deep-
+Speed [39], and PyTorch FSDP [57] are the most
+popular open-source training frameworks with vari-
+ous parallelism strategies [3, 20, 25, 32, 33, 38, 40].
+Some works [1, 9, 46] explore overlapping communi-
+cation and computation operators to reduce device
+idle time and improve resource utilization. Alpa [58],
+nnScaler [30], and Unity [42] automatically identify
+the optimal hybrid parallelism strategy on specified
+resources. These frameworks focus on generic large-
+scale models rather than multimodal LLM training,
+and thus lack tailored designs to efficiently address
+MLLM architectures, encoder-LLM orchestration,
+and dynamic multimodal workloads.
+MultiModal Training Systems.With the ad-
+vent of multimodal tasks, recent works have studied
+building dedicated training systems for multimodal
+15
+
+LLMs (MLLMs). Megatron-LM [40] and Transform-
+ers [49] support training MLLMs but still in the
+way of unimodal training, treating encoders as em-
+bedding layers of the LLM backbone. DistMM [18]
+and DistTrain [55] propose disaggregating encoders
+and the LLM backbone as two separate models,
+while exploring heterogeneity-aware model partition-
+ing, resource allocation, and data balancing for
+MLLMs. Optimus [13], GraphPipe [21], Spindle [47],
+and PipeWeaver [51] propose either fine-grained
+multi-tiered bubble exploitation or dynamic pipeline
+scheduling algorithms to reduce execution bubbles.
+These researches represent valuable academic efforts
+inexploringthegenericparadigmofmultimodaltrain-
+ing, providing insights that inspire the design choices
+of MegaScale-Omni. However, from our experience,
+they either introduce substantial engineering com-
+plexity or rely on idealized algorithms that can lead
+to unstable performance in industrial deployment.
+MegaScale-Omni is designed as a foundational sys-
+tem that remains extensible to advanced scheduling
+algorithms to further improve MLLM training effi-
+ciency.
+9 Conclusion
+This paper presents MegaScale-Omni, an industrial-
+grade MLLM training system for dynamic workload
+adaption and hyper-scale deployment with thousands
+of GPUs. The core idea of MegaScale-Omni is the
+encoder-LLM multiplexing scheme, which decouples
+parallelization, colocates resources, and jointly orches-
+trates the execution for encoders and the LLM back-
+bone. It also employs data reordering and resharding
+optimizations to balance encoder and LLM workloads.
+Experiments demonstrate that MegaScale-Omni im-
+proves training throughput by1.27x-7.57x under
+dynamic multimodal workloads. We hope our in-
+sights will inspire future research and advance generic
+paradigms for MLLM training.
+16
+
+References
+[1] Nvidia transformer engine. https://github.com/
+NVIDIA/TransformerEngine, 2022.
+[2] Internlm technical report. https://github.com/
+InternLM/InternLM-techreport, 2023.
+[3] Nvidia context parallel package. https://docs.
+nvidia.com/megatron-core/developer-guide/
+latest/api-guide/context_parallel.html, 2025.
+[4] Gemini 2.5 flash. https://deepmind.google/
+models/gemini/flash/, 2025.
+[5] Shuai Bai, Keqin Chen, Xuejing Liu, Jialin Wang,
+Wenbin Ge, Sibo Song, Kai Dang, Peng Wang,
+Shijie Wang, Jun Tang, Humen Zhong, Yuanzhi
+Zhu, Mingkun Yang, Zhaohai Li, Jianqiang Wan,
+Pengfei Wang, Wei Ding, Zheren Fu, Yiheng Xu,
+Jiabo Ye, Xi Zhang, Tianbao Xie, Zesen Cheng,
+Hang Zhang, Zhibo Yang, Haiyang Xu, and Jun-
+yang Lin. Qwen2.5-vl technical report, 2025. URL
+https://arxiv.org/abs/2502.13923.
+[6] S. Boettcher and S. Mertens. Analysis of
+the karmarkar-karp differencing algorithm. The
+European Physical Journal B, 65(1):131-140, Au-
+gust 2008. ISSN 1434-6036. doi: 10.1140/epjb/
+e2008-00320-9. URL http://dx.doi.org/10.1140/
+epjb/e2008-00320-9.
+[7] Florian Bordes, Richard Yuanzhe Pang, Anurag Ajay,
+Alexander C. Li, Adrien Bardes, Suzanne Petryk,
+Oscar Maas, Zhiqiu Lin, Anas Mahmoud, Bar-
+gav Jayaraman, Mark Ibrahim, Melissa Hall, Yun-
+yang Xiong, Jonathan Lebensold, Candace Ross,
+Srihari Jayakumar, Chuan Guo, Diane Bouchacourt,
+Haider Al-Tahan, Karthik Padthe, Vasu Sharma,
+HuXu, XiaoqingEllenTan, MeganRichards, Samuel
+Lavoie, Pietro Astolfi, Reyhane Askari Hemmat, Jun
+Chen, Kushal Tirumala, Rim Assouel, Mazda Moay-
+eri, Arjang Talattof, Kamalika Chaudhuri, Zechun
+Liu, Xilun Chen, Quentin Garrido, Karen Ullrich,
+Aishwarya Agrawal, Kate Saenko, Asli Celikyilmaz,
+and Vikas Chandra. An introduction to vision-
+language modeling, 2024. URLhttps://arxiv.org/
+abs/2405.17247.
+[8] Zheng Cai, Maosong Cao, Haojiong Chen, Kai Chen,
+Keyu Chen, Xin Chen, Xun Chen, Zehui Chen,
+Zhi Chen, Pei Chu, Xiaoyi Dong, Haodong Duan,
+Qi Fan, Zhaoye Fei, Yang Gao, Jiaye Ge, Chenya
+Gu, Yuzhe Gu, Tao Gui, Aijia Guo, Qipeng Guo,
+Conghui He, Yingfan Hu, Ting Huang, Tao Jiang,
+Penglong Jiao, Zhenjiang Jin, Zhikai Lei, Jiaxing Li,
+Jingwen Li, Linyang Li, Shuaibin Li, Wei Li, Yin-
+ing Li, Hongwei Liu, Jiangning Liu, Jiawei Hong,
+Kaiwen Liu, Kuikun Liu, Xiaoran Liu, Chengqi Lv,
+Haijun Lv, Kai Lv, Li Ma, Runyuan Ma, Zerun
+Ma, Wenchang Ning, Linke Ouyang, Jiantao Qiu,
+Yuan Qu, Fukai Shang, Yunfan Shao, Demin Song,
+Zifan Song, Zhihao Sui, Peng Sun, Yu Sun, Huanze
+Tang, Bin Wang, Guoteng Wang, Jiaqi Wang, Ji-
+ayu Wang, Rui Wang, Yudong Wang, Ziyi Wang,
+Xingjian Wei, Qizhen Weng, Fan Wu, Yingtong
+Xiong, Chao Xu, Ruiliang Xu, Hang Yan, Yirong
+Yan, Xiaogui Yang, Haochen Ye, Huaiyuan Ying, Jia
+Yu, Jing Yu, Yuhang Zang, Chuyu Zhang, Li Zhang,
+Pan Zhang, Peng Zhang, Ruijie Zhang, Shuo Zhang,
+Songyang Zhang, Wenjian Zhang, Wenwei Zhang,
+Xingcheng Zhang, Xinyue Zhang, Hui Zhao, Qian
+Zhao, Xiaomeng Zhao, Fengzhe Zhou, Zaida Zhou,
+Jingming Zhuo, Yicheng Zou, Xipeng Qiu, Yu Qiao,
+and Dahua Lin. Internlm2 technical report, 2024.
+URLhttps://arxiv.org/abs/2403.17297.
+[9] Liwen Chang, Wenlei Bao, Qi Hou, Chengquan
+Jiang, Ningxin Zheng, Yinmin Zhong, Xuanrun
+Zhang, Zuquan Song, Ziheng Jiang, Haibin Lin,
+et al. Flux: Fast software-based communication over-
+lap on gpus through kernel fusion.arXiv preprint
+arXiv:2406.06858, 2024.
+[10] Tri Dao. Flashattention-2: Faster attention with
+better parallelism and work partitioning, 2023. URL
+https://arxiv.org/abs/2307.08691.
+[11] Mostafa Dehghani, Basil Mustafa, Josip Djo-
+longa, Jonathan Heek, Matthias Minderer, Mathilde
+Caron, Andreas Steiner, Joan Puigcerver, Robert
+Geirhos, Ibrahim Alabdulmohsin, Avital Oliver, Pi-
+otr Padlewski, Alexey Gritsenko, Mario Lui, and
+Neil Houlsby. Patch n' pack: Navit, a vision trans-
+former for any aspect ratio and resolution, 2023.
+URLhttps://arxiv.org/abs/2307.06304.
+[12] Alexey Dosovitskiy, Lucas Beyer, Alexander
+Kolesnikov, Dirk Weissenborn, Xiaohua Zhai,
+Thomas Unterthiner, Mostafa Dehghani, Matthias
+Minderer, GeorgHeigold, SylvainGelly, JakobUszko-
+reit, and Neil Houlsby. An image is worth 16x16
+words: Transformers for image recognition at scale,
+2021. URLhttps://arxiv.org/abs/2010.11929.
+[13] Weiqi Feng, Yangrui Chen, Shaoyu Wang, Yanghua
+Peng, Haibin Lin, and Minlan Yu. Optimus: Acceler-
+ating large-scale multi-modal llm training by bubble
+exploitation. arXiv preprint arXiv:2408.03505, 2024.
+[14] Yu Gao, Lixue Gong, Qiushan Guo, Xiaoxia Hou,
+Zhichao Lai, Fanshi Li, Liang Li, Xiaochen Lian,
+Chao Liao, Liyang Liu, Wei Liu, Yichun Shi, Shiqi
+Sun, Yu Tian, Zhi Tian, Peng Wang, Rui Wang,
+Xuanda Wang, Xun Wang, Ye Wang, Guofeng Wu,
+Jie Wu, Xin Xia, Xuefeng Xiao, Zhonghua Zhai,
+Xinyu Zhang, Qi Zhang, Yuwei Zhang, Shijia Zhao,
+Jianchao Yang, and Weilin Huang. Seedream 3.0
+technical report, 2025. URL https://arxiv.org/
+abs/2504.11346.
+[15] Hao Ge, Junda Feng, Qi Huang, Fangcheng Fu, Xi-
+aonan Nie, Lei Zuo, Haibin Lin, Bin Cui, and Xin
+17
+
+Liu. Bytescale: Efficient scaling of llm training with
+a 2048k context length on more than 12,000 gpus,
+2025. URLhttps://arxiv.org/abs/2502.21231.
+[16] Dong Guo, Faming Wu, Feida Zhu, Fuxing Leng,
+Guang Shi, Haobin Chen, Haoqi Fan, Jian Wang,
+Jianyu Jiang, Jiawei Wang, Jingji Chen, Jingjia
+Huang, Kang Lei, Liping Yuan, Lishu Luo, Pengfei
+Liu, Qinghao Ye, Rui Qian, Shen Yan, Shixiong
+Zhao, Shuai Peng, Shuangye Li, Sihang Yuan, Sijin
+Wu, Tianheng Cheng, Weiwei Liu, Wenqian Wang,
+Xianhan Zeng, Xiao Liu, Xiaobo Qin, Xiaohan Ding,
+Xiaojun Xiao, Xiaoying Zhang, Xuanwei Zhang, Xue-
+han Xiong, Yanghua Peng, Yangrui Chen, Yanwei
+Li, Yanxu Hu, Yi Lin, Yiyuan Hu, Yiyuan Zhang,
+Youbin Wu, Yu Li, Yudong Liu, Yue Ling, Yujia Qin,
+Zanbo Wang, Zhiwu He, Aoxue Zhang, Bairen Yi,
+Bencheng Liao, Can Huang, Can Zhang, Chaorui
+Deng, Chaoyi Deng, Cheng Lin, Cheng Yuan, Cheng-
+gang Li, Chenhui Gou, Chenwei Lou, Chengzhi Wei,
+Chundian Liu, Chunyuan Li, Deyao Zhu, Donghong
+Zhong, Feng Li, Feng Zhang, Gang Wu, Guodong Li,
+Guohong Xiao, Haibin Lin, Haihua Yang, Haoming
+Wang, Heng Ji, Hongxiang Hao, Hui Shen, Huixia
+Li, Jiahao Li, Jialong Wu, Jianhua Zhu, Jianpeng
+Jiao, Jiashi Feng, Jiaze Chen, Jianhui Duan, Jihao
+Liu, Jin Zeng, Jingqun Tang, Jingyu Sun, Joya Chen,
+Jun Long, Junda Feng, Junfeng Zhan, Junjie Fang,
+Junting Lu, Kai Hua, Kai Liu, Kai Shen, Kaiyuan
+Zhang, Ke Shen, Ke Wang, Keyu Pan, Kun Zhang,
+Kunchang Li, Lanxin Li, Lei Li, Lei Shi, Li Han,
+Liang Xiang, Liangqiang Chen, Lin Chen, Lin Li,
+Lin Yan, Liying Chi, Longxiang Liu, Mengfei Du,
+Mingxuan Wang, Ningxin Pan, Peibin Chen, Pengfei
+Chen, Pengfei Wu, Qingqing Yuan, Qingyao Shuai,
+Qiuyan Tao, Renjie Zheng, Renrui Zhang, Ru Zhang,
+Rui Wang, Rui Yang, Rui Zhao, Shaoqiang Xu, Shi-
+hao Liang, Shipeng Yan, Shu Zhong, Shuaishuai
+Cao, Shuangzhi Wu, Shufan Liu, Shuhan Chang,
+Songhua Cai, Tenglong Ao, Tianhao Yang, Tingting
+Zhang, Wanjun Zhong, Wei Jia, Wei Weng, Wei-
+hao Yu, Wenhao Huang, Wenjia Zhu, Wenli Yang,
+Wenzhi Wang, Xiang Long, XiangRui Yin, Xiao Li,
+Xiaolei Zhu, Xiaoying Jia, Xijin Zhang, Xin Liu,
+Xinchen Zhang, Xinyu Yang, Xiongcai Luo, Xiuli
+Chen, Xuantong Zhong, Xuefeng Xiao, Xujing Li,
+Yan Wu, Yawei Wen, Yifan Du, Yihao Zhang, Yin-
+ing Ye, Yonghui Wu, Yu Liu, Yu Yue, Yufeng Zhou,
+Yufeng Yuan, Yuhang Xu, Yuhong Yang, Yun Zhang,
+Yunhao Fang, Yuntao Li, Yurui Ren, Yuwen Xiong,
+Zehua Hong, Zehua Wang, Zewei Sun, Zeyu Wang,
+Zhao Cai, Zhaoyue Zha, Zhecheng An, Zhehui Zhao,
+Zhengzhuo Xu, Zhipeng Chen, Zhiyong Wu, Zhuo-
+fan Zheng, Zihao Wang, Zilong Huang, Ziyu Zhu,
+and Zuquan Song. Seed1.5-vl technical report, 2025.
+URLhttps://arxiv.org/abs/2505.07062.
+[17] Ailin Huang, Boyong Wu, Bruce Wang, Chao Yan,
+Chen Hu, Chengli Feng, Fei Tian, Feiyu Shen, Jing-
+bei Li, Mingrui Chen, Peng Liu, Ruihang Miao,
+Wang You, Xi Chen, Xuerui Yang, Yechang Huang,
+Yuxiang Zhang, Zheng Gong, Zixin Zhang, Hongyu
+Zhou, Jianjian Sun, Brian Li, Chengting Feng,
+Changyi Wan, Hanpeng Hu, Jianchang Wu, Jiangjie
+Zhen, Ranchen Ming, Song Yuan, Xuelin Zhang,
+Yu Zhou, Bingxin Li, Buyun Ma, Hongyuan Wang,
+Kang An, Wei Ji, Wen Li, Xuan Wen, Xiangwen
+Kong, Yuankai Ma, Yuanwei Liang, Yun Mou, Bahti-
+yar Ahmidi, Bin Wang, Bo Li, Changxin Miao,
+Chen Xu, Chenrun Wang, Dapeng Shi, Deshan Sun,
+Dingyuan Hu, Dula Sai, Enle Liu, Guanzhe Huang,
+Gulin Yan, Heng Wang, Haonan Jia, Haoyang Zhang,
+Jiahao Gong, Junjing Guo, Jiashuai Liu, Jiahong
+Liu, Jie Feng, Jie Wu, Jiaoren Wu, Jie Yang, Jin-
+guo Wang, Jingyang Zhang, Junzhe Lin, Kaixiang
+Li, Lei Xia, Li Zhou, Liang Zhao, Longlong Gu,
+Mei Chen, Menglin Wu, Ming Li, Mingxiao Li, Min-
+gliang Li, Mingyao Liang, Na Wang, Nie Hao, Qiling
+Wu, Qinyuan Tan, Ran Sun, Shuai Shuai, Shaoliang
+Pang, Shiliang Yang, Shuli Gao, Shanshan Yuan,
+Siqi Liu, Shihong Deng, Shilei Jiang, Sitong Liu,
+Tiancheng Cao, Tianyu Wang, Wenjin Deng, Wuxun
+Xie, Weipeng Ming, Wenqing He, Wen Sun, Xin Han,
+Xin Huang, Xiaomin Deng, Xiaojia Liu, Xin Wu,
+Xu Zhao, Yanan Wei, Yanbo Yu, Yang Cao, Yang-
+guang Li, Yangzhen Ma, Yanming Xu, Yaoyu Wang,
+Yaqiang Shi, Yilei Wang, Yizhuang Zhou, Yinmin
+Zhong, Yang Zhang, Yaoben Wei, Yu Luo, Yuanwei
+Lu, Yuhe Yin, Yuchu Luo, Yuanhao Ding, Yuting
+Yan, Yaqi Dai, Yuxiang Yang, Zhe Xie, Zheng Ge,
+Zheng Sun, Zhewei Huang, Zhichao Chang, Zhisheng
+Guan, Zidong Yang, Zili Zhang, Binxing Jiao, Daxin
+Jiang, Heung-Yeung Shum, Jiansheng Chen, Jing
+Li, Shuchang Zhou, Xiangyu Zhang, Xinhao Zhang,
+and Yibo Zhu. Step-audio: Unified understanding
+and generation in intelligent speech interaction, 2025.
+URLhttps://arxiv.org/abs/2502.11946.
+[18] Jun Huang, Zhen Zhang, Shuai Zheng, Feng
+Qin, and Yida Wang. DISTMM: Accelerating
+distributed multimodal model training. In 21st
+USENIX Symposium on NetworkedSystems Design
+and Implementation (NSDI 24), pages 1157-1171,
+Santa Clara, CA, April 2024. USENIX Association.
+ISBN978-1-939133-39-7. URL https://www.usenix.
+org/conference/nsdi24/presentation/huang.
+[19] Yanping Huang, Youlong Cheng, Ankur Bapna,
+Orhan Firat, Dehao Chen, Mia Chen, HyoukJoong
+Lee, Jiquan Ngiam, Quoc V Le, Yonghui Wu,
+et al. Gpipe: Efficient training of giant neural net-
+works using pipeline parallelism.Advancesin neural
+information processing systems, 32, 2019.
+[20] Sam Ade Jacobs, Masahiro Tanaka, Chengming
+Zhang, Minjia Zhang, Shuaiwen Leon Song, Samyam
+Rajbhandari, and Yuxiong He. Deepspeed ulysses:
+System optimizations for enabling training of ex-
+18
+
+treme long sequence transformer models, 2023. URL
+https://arxiv.org/abs/2309.14509.
+[21] Byungsoo Jeon, Mengdi Wu, Shiyi Cao, Sunghyun
+Kim, Sunghyun Park, Neeraj Aggarwal, Colin Unger,
+Daiyaan Arfeen, Peiyuan Liao, Xupeng Miao, Mo-
+hammad Alizadeh, Gregory R. Ganger, Tianqi Chen,
+and Zhihao Jia. Graphpipe: Improving performance
+and scalability of dnn training with graph pipeline
+parallelism, 2024. URL https://arxiv.org/abs/
+2406.17145.
+[22] Chenyu Jiang, Zhen Jia, Shuai Zheng, Yida Wang,
+and Chuan Wu. Dynapipe: Optimizing multi-
+task training through dynamic pipelines. In
+Proceedings oftheNineteenthEuropean Conference
+on Computer Systems, pages 542-559, 2024.
+[23] Ziheng Jiang, Haibin Lin, Yinmin Zhong, Qi Huang,
+Yangrui Chen, Zhi Zhang, Yanghua Peng, Xiang Li,
+Cong Xie, Shibiao Nong, Yulu Jia, Sun He, Hongmin
+Chen, Zhihao Bai, Qi Hou, Shipeng Yan, Ding Zhou,
+Yiyao Sheng, Zhuo Jiang, Haohan Xu, Haoran Wei,
+Zhang Zhang, Pengfei Nie, Leqi Zou, Sida Zhao,
+Liang Xiang, Zherui Liu, Zhe Li, Xiaoying Jia, Jianxi
+Ye, Xin Jin, and Xin Liu. Megascale: Scaling large
+language model training to more than 10,000 gpus,
+2024. URLhttps://arxiv.org/abs/2402.15627.
+[24] Diederik P Kingma and Max Welling. Auto-encoding
+variational bayes, 2022. URLhttps://arxiv.org/
+abs/1312.6114.
+[25] Vijay Korthikanti, Jared Casper, Sangkug Lym,
+Lawrence McAfee, Michael Andersch, Mohammad
+Shoeybi, and Bryan Catanzaro. Reducing activation
+recomputation in large transformer models, 2022.
+URLhttps://arxiv.org/abs/2205.05198.
+[26] Alina Kuznetsova, Hassan Rom, Neil Alldrin, Jasper
+Uijlings, Ivan Krasin, Jordi Pont-Tuset, Shahab
+Kamali, Stefan Popov, Matteo Malloci, Alexander
+Kolesnikov, Tom Duerig, and Vittorio Ferrari. The
+open images dataset v4: Unified image classifica-
+tion, object detection, and visual relationship de-
+tection at scale.International Journal of Computer
+Vision, 128(7):1956-1981, March 2020. ISSN 1573-
+1405. doi: 10.1007/s11263-020-01316-z. URL http:
+//dx.doi.org/10.1007/s11263-020-01316-z.
+[27] Shen Li, Yanli Zhao, Rohan Varma, Omkar Salpekar,
+Pieter Noordhuis, Teng Li, Adam Paszke, Jeff Smith,
+Brian Vaughan, Pritam Damania, et al. Pytorch dis-
+tributed: Experiences on accelerating data parallel
+training. arXiv preprint arXiv:2006.15704, 2020.
+[28] Zhuohan Li, Siyuan Zhuang, Shiyuan Guo, Danyang
+Zhuo, Hao Zhang, Dawn Song, and Ion Stoica. Ter-
+apipe: Token-level pipeline parallelism for train-
+ing large-scale language models. In International
+Conference on Machine Learning, pages 6543-6552.
+PMLR, 2021.
+[29] Chao Liao, Liyang Liu, Xun Wang, Zhengxiong Luo,
+Xinyu Zhang, Wenliang Zhao, Jie Wu, Liang Li, Zhi
+Tian, and Weilin Huang. Mogao: An omni founda-
+tion model for interleaved multi-modal generation,
+2025. URLhttps://arxiv.org/abs/2505.05472.
+[30] Zhiqi Lin, Youshan Miao, Quanlu Zhang, Fan Yang,
+Yi Zhu, Cheng Li, Saeed Maleki, Xu Cao, Ning
+Shang, Yilei Yang, et al. {nnScaler}:{Constraint-
+Guided} parallelization plan generation for deep
+learning training. In 18th USENIX Symposium
+on Operating Systems Design and Implementation
+(OSDI 24), pages 347-363, 2024.
+[31] ZeLiu, JiaNing, YueCao, YixuanWei, ZhengZhang,
+Stephen Lin, and Han Hu. Video swin transformer,
+2021. URLhttps://arxiv.org/abs/2106.13230.
+[32] Deepak Narayanan, Aaron Harlap, Amar Phan-
+ishayee, Vivek Seshadri, Nikhil R Devanur, Gre-
+gory R Ganger, Phillip B Gibbons, and Matei Za-
+haria. Pipedream: Generalized pipeline parallelism
+for dnn training. InProceedings of the 27th ACM
+Symposium on Operating Systems Principles, pages
+1-15, 2019.
+[33] Deepak Narayanan, Mohammad Shoeybi, Jared
+Casper, Patrick LeGresley, Mostofa Patwary, Vijay
+Korthikanti, Dmitri Vainbrand, Prethvi Kashinkunti,
+Julie Bernauer, Bryan Catanzaro, et al. Effi-
+cient large-scale language model training on gpu
+clusters using megatron-lm. In Proceedings of
+the International Conference for High Performance
+Computing, Networking, Storage and Analysis,
+pages 1-15, 2021.
+[34] OpenAI, :, Aaron Hurst, Adam Lerer, Adam P.
+Goucher, Adam Perelman, Aditya Ramesh, Aidan
+Clark, AJ Ostrow, Akila Welihinda, Alan Hayes,
+Alec Radford, Aleksander Mdry, Alex Baker-
+Whitcomb, Alex Beutel, Alex Borzunov, Alex Car-
+ney, Alex Chow, Alex Kirillov, Alex Nichol, Alex
+Paino, Alex Renzin, Alex Tachard Passos, Alexan-
+der Kirillov, Alexi Christakis, Alexis Conneau,
+Ali Kamali, Allan Jabri, Allison Moyer, Allison
+Tam, Amadou Crookes, Amin Tootoochian, Amin
+Tootoonchian, Ananya Kumar, Andrea Vallone, An-
+drej Karpathy, Andrew Braunstein, Andrew Cann,
+Andrew Codispoti, Andrew Galu, Andrew Kondrich,
+Andrew Tulloch, Andrey Mishchenko, Angela Baek,
+Angela Jiang, Antoine Pelisse, Antonia Woodford,
+Anuj Gosalia, Arka Dhar, Ashley Pantuliano, Avi
+Nayak, Avital Oliver, Barret Zoph, Behrooz Ghor-
+bani, Ben Leimberger, Ben Rossen, Ben Sokolowsky,
+Ben Wang, Benjamin Zweig, Beth Hoover, Blake
+Samic, Bob McGrew, Bobby Spero, Bogo Giertler,
+Bowen Cheng, Brad Lightcap, Brandon Walkin,
+Brendan Quinn, Brian Guarraci, Brian Hsu, Bright
+Kellogg, Brydon Eastman, Camillo Lugaresi, Car-
+roll Wainwright, Cary Bassin, Cary Hudson, Casey
+Chu, Chad Nelson, Chak Li, Chan Jun Shern,
+19
+
+Channing Conger, Charlotte Barette, Chelsea Voss,
+Chen Ding, Cheng Lu, Chong Zhang, Chris Beau-
+mont, Chris Hallacy, Chris Koch, Christian Gibson,
+Christina Kim, Christine Choi, Christine McLeavey,
+Christopher Hesse, Claudia Fischer, Clemens Win-
+ter, Coley Czarnecki, Colin Jarvis, Colin Wei, Con-
+stantin Koumouzelis, Dane Sherburn, Daniel Kap-
+pler, Daniel Levin, Daniel Levy, David Carr, David
+Farhi, David Mely, David Robinson, David Sasaki,
+Denny Jin, Dev Valladares, Dimitris Tsipras, Doug
+Li, Duc Phong Nguyen, Duncan Findlay, Edede
+Oiwoh, Edmund Wong, Ehsan Asdar, Elizabeth
+Proehl, Elizabeth Yang, Eric Antonow, Eric Kramer,
+Eric Peterson, Eric Sigler, Eric Wallace, Eugene
+Brevdo, Evan Mays, Farzad Khorasani, Felipe Pet-
+roski Such, Filippo Raso, Francis Zhang, Fred von
+Lohmann, Freddie Sulit, Gabriel Goh, Gene Oden,
+Geoff Salmon, Giulio Starace, Greg Brockman, Hadi
+Salman, Haiming Bao, Haitang Hu, Hannah Wong,
+Haoyu Wang, Heather Schmidt, Heather Whitney,
+Heewoo Jun, Hendrik Kirchner, Henrique Ponde
+de Oliveira Pinto, Hongyu Ren, Huiwen Chang,
+Hyung Won Chung, Ian Kivlichan, Ian O'Connell,
+Ian O'Connell, Ian Osband, Ian Silber, Ian Sohl,
+Ibrahim Okuyucu, Ikai Lan, Ilya Kostrikov, Ilya
+Sutskever, Ingmar Kanitscheider, Ishaan Gulrajani,
+Jacob Coxon, Jacob Menick, Jakub Pachocki, James
+Aung, James Betker, James Crooks, James Lennon,
+Jamie Kiros, Jan Leike, Jane Park, Jason Kwon,
+Jason Phang, Jason Teplitz, Jason Wei, Jason Wolfe,
+Jay Chen, Jeff Harris, Jenia Varavva, Jessica Gan
+Lee, Jessica Shieh, Ji Lin, Jiahui Yu, Jiayi Weng,
+Jie Tang, Jieqi Yu, Joanne Jang, Joaquin Quinonero
+Candela, Joe Beutler, Joe Landers, Joel Parish, Jo-
+hannes Heidecke, John Schulman, Jonathan Lach-
+man, Jonathan McKay, Jonathan Uesato, Jonathan
+Ward, Jong Wook Kim, Joost Huizinga, Jordan
+Sitkin, Jos Kraaijeveld, Josh Gross, Josh Kaplan,
+Josh Snyder, Joshua Achiam, Joy Jiao, Joyce Lee,
+Juntang Zhuang, Justyn Harriman, Kai Fricke, Kai
+Hayashi, Karan Singhal, Katy Shi, Kavin Karthik,
+Kayla Wood, Kendra Rimbach, Kenny Hsu, Kenny
+Nguyen, Keren Gu-Lemberg, Kevin Button, Kevin
+Liu, Kiel Howe, Krithika Muthukumar, Kyle Luther,
+Lama Ahmad, Larry Kai, Lauren Itow, Lauren
+Workman, Leher Pathak, Leo Chen, Li Jing, Lia
+Guy, Liam Fedus, Liang Zhou, Lien Mamitsuka, Lil-
+ian Weng, Lindsay McCallum, Lindsey Held, Long
+Ouyang, Louis Feuvrier, Lu Zhang, Lukas Kon-
+draciuk, Lukasz Kaiser, Luke Hewitt, Luke Metz,
+Lyric Doshi, Mada Aflak, Maddie Simens, Madelaine
+Boyd, Madeleine Thompson, Marat Dukhan, Mark
+Chen, Mark Gray, Mark Hudnall, Marvin Zhang,
+Marwan Aljubeh, Mateusz Litwin, Matthew Zeng,
+Max Johnson, Maya Shetty, Mayank Gupta, Meghan
+Shah, Mehmet Yatbaz, Meng Jia Yang, Mengchao
+Zhong, Mia Glaese, Mianna Chen, Michael Jan-
+ner, Michael Lampe, Michael Petrov, Michael Wu,
+Michele Wang, Michelle Fradin, Michelle Pokrass,
+Miguel Castro, Miguel Oom Temudo de Castro,
+Mikhail Pavlov, Miles Brundage, Miles Wang, Mi-
+nal Khan, Mira Murati, Mo Bavarian, Molly Lin,
+Murat Yesildal, Nacho Soto, Natalia Gimelshein, Na-
+talie Cone, Natalie Staudacher, Natalie Summers,
+Natan LaFontaine, Neil Chowdhury, Nick Ryder,
+Nick Stathas, Nick Turley, Nik Tezak, Niko Felix,
+Nithanth Kudige, Nitish Keskar, Noah Deutsch, Noel
+Bundick, Nora Puckett, Ofir Nachum, Ola Okelola,
+Oleg Boiko, Oleg Murk, Oliver Jaffe, Olivia Watkins,
+Olivier Godement, Owen Campbell-Moore, Patrick
+Chao, Paul McMillan, Pavel Belov, Peng Su, Peter
+Bak, Peter Bakkum, Peter Deng, Peter Dolan, Pe-
+ter Hoeschele, Peter Welinder, Phil Tillet, Philip
+Pronin, Philippe Tillet, Prafulla Dhariwal, Qiming
+Yuan, Rachel Dias, Rachel Lim, Rahul Arora, Rajan
+Troll, Randall Lin, Rapha Gontijo Lopes, Raul Puri,
+Reah Miyara, Reimar Leike, Renaud Gaubert, Reza
+Zamani, Ricky Wang, Rob Donnelly, Rob Honsby,
+Rocky Smith, Rohan Sahai, Rohit Ramchandani,
+Romain Huet, Rory Carmichael, Rowan Zellers, Roy
+Chen, Ruby Chen, Ruslan Nigmatullin, Ryan Cheu,
+Saachi Jain, Sam Altman, Sam Schoenholz, Sam
+Toizer, Samuel Miserendino, Sandhini Agarwal, Sara
+Culver, Scott Ethersmith, Scott Gray, Sean Grove,
+Sean Metzger, Shamez Hermani, Shantanu Jain,
+Shengjia Zhao, Sherwin Wu, Shino Jomoto, Shi-
+rong Wu, Shuaiqi, Xia, Sonia Phene, Spencer Papay,
+Srinivas Narayanan, Steve Coffey, Steve Lee, Stew-
+art Hall, Suchir Balaji, Tal Broda, Tal Stramer,
+Tao Xu, Tarun Gogineni, Taya Christianson, Ted
+Sanders, Tejal Patwardhan, Thomas Cunninghman,
+Thomas Degry, Thomas Dimson, Thomas Raoux,
+Thomas Shadwell, Tianhao Zheng, Todd Underwood,
+Todor Markov, Toki Sherbakov, Tom Rubin, Tom
+Stasi, Tomer Kaftan, Tristan Heywood, Troy Peter-
+son, Tyce Walters, Tyna Eloundou, Valerie Qi, Veit
+Moeller, Vinnie Monaco, Vishal Kuo, Vlad Fomenko,
+Wayne Chang, Weiyi Zheng, Wenda Zhou, Wesam
+Manassra, Will Sheu, Wojciech Zaremba, Yash Patil,
+Yilei Qian, Yongjik Kim, Youlong Cheng, Yu Zhang,
+Yuchen He, Yuchen Zhang, Yujia Jin, Yunxing Dai,
+and Yury Malkov. Gpt-4o system card, 2024. URL
+https://arxiv.org/abs/2410.21276.
+[35] Vassil Panayotov, Guoguo Chen, Daniel Povey, and
+Sanjeev Khudanpur. Librispeech: An asr corpus
+based on public domain audio books. In2015 IEEE
+International Conference on Acoustics, Speech and
+Signal Processing (ICASSP), pages 5206-5210, 2015.
+doi: 10.1109/ICASSP.2015.7178964.
+[36] Penghui Qi, Xinyi Wan, Guangxing Huang, and Min
+Lin. Zero bubble pipeline parallelism.arXiv preprint
+arXiv:2401.10241, 2023.
+[37] Samyam Rajbhandari, Jeff Rasley, Olatunji Ruwase,
+and Yuxiong He. Zero: Memory optimizations to-
+ward training trillion parameter models. InSC20:
+20
+
+International Conference for High Performance
+Computing, Networking, Storage and Analysis,
+pages 1-16. IEEE, 2020.
+[38] Samyam Rajbhandari, Conglong Li, Zhewei Yao,
+Minjia Zhang, Reza Yazdani Aminabadi, Ammar Ah-
+mad Awan, Jeff Rasley, and Yuxiong He. Deepspeed-
+moe: Advancing mixture-of-experts inference and
+trainingtopowernext-generationaiscale, 2022. URL
+https://arxiv.org/abs/2201.05596.
+[39] Jeff Rasley, Samyam Rajbhandari, Olatunji Ruwase,
+and Yuxiong He. Deepspeed: System optimiza-
+tions enable training deep learning models with
+over 100 billion parameters. InProceedings of the
+26th ACM SIGKDD International Conference on
+Knowledge Discovery & Data Mining, KDD '20,
+page 3505-3506, New York, NY, USA, 2020. Associa-
+tion for Computing Machinery. ISBN 9781450379984.
+doi: 10.1145/3394486.3406703. URL https://doi.
+org/10.1145/3394486.3406703.
+[40] Mohammad Shoeybi, Mostofa Patwary, Raul Puri,
+Patrick LeGresley, Jared Casper, and Bryan Catan-
+zaro. Megatron-lm: Training multi-billion parameter
+language models using model parallelism. arXiv
+preprint arXiv:1909.08053, 2019.
+[41] Hugo Touvron, Thibaut Lavril, Gautier Izacard,
+Xavier Martinet, Marie-Anne Lachaux, Timothe
+Lacroix, Baptiste Rozire, Naman Goyal, Eric Ham-
+bro, Faisal Azhar, et al. Llama: Open and effi-
+cient foundation language models. arXiv preprint
+arXiv:2302.13971, 2023.
+[42] Colin Unger, Zhihao Jia, Wei Wu, Sina Lin, Man-
+deep Baines, Carlos Efrain Quintero Narvaez, Vinay
+Ramakrishnaiah, Nirmal Prajapati, Pat McCormick,
+Jamaludin Mohd-Yusof, et al. Unity: Accelerat-
+ing {DNN} training through joint optimization of
+algebraic transformations and parallelization. In
+16th USENIX Symposium on Operating Systems
+Design and Implementation (OSDI 22), pages 267-
+284, 2022.
+[43] Borui Wan, Mingji Han, Yiyao Sheng, Zhichao Lai,
+Mofan Zhang, Junda Zhang, Yanghua Peng, Haibin
+Lin, Xin Liu, and Chuan Wu. Bytecheckpoint: A
+unified checkpointing system for llm development.
+arXiv preprint arXiv:2407.20143, 2024.
+[44] Dingdong Wang, Mingyu Cui, Dongchao Yang,
+Xueyuan Chen, and Helen Meng. A compara-
+tive study of discrete speech tokens for semantic-
+related tasks with large language models, 2024. URL
+https://arxiv.org/abs/2411.08742.
+[45] Peng Wang, Shuai Bai, Sinan Tan, Shijie Wang,
+Zhihao Fan, Jinze Bai, Keqin Chen, Xuejing Liu,
+Jialin Wang, Wenbin Ge, Yang Fan, Kai Dang,
+Mengfei Du, Xuancheng Ren, Rui Men, Dayiheng
+Liu, Chang Zhou, Jingren Zhou, and Junyang Lin.
+Qwen2-vl: Enhancing vision-language model's per-
+ception of the world at any resolution, 2024. URL
+https://arxiv.org/abs/2409.12191.
+[46] Shibo Wang, Jinliang Wei, Amit Sabne, Andy
+Davis, Berkin Ilbeyi, Blake Hechtman, Dehao Chen,
+Karthik Srinivasa Murthy, Marcello Maggioni, Qiao
+Zhang, et al. Overlap communication with de-
+pendent computation via decomposition in large
+deep learning models. In Proceedings of the 28th
+ACM International Conference on Architectural
+Support forProgrammingLanguagesandOperating
+Systems, Volume1, pages 93-106, 2022.
+[47] Yujie Wang, Shenhan Zhu, Fangcheng Fu, Xupeng
+Miao, Jie Zhang, Juan Zhu, Fan Hong, Yong Li, and
+Bin Cui. Spindle: Efficient distributed training of
+multi-task large models via wavefront scheduling,
+2025. URLhttps://arxiv.org/abs/2409.03365.
+[48] Zheng Wang, Anna Cai, Xinfeng Xie, Zaifeng Pan,
+Yue Guan, Weiwei Chu, Jie Wang, Shikai Li, Jianyu
+Huang, Chris Cai, Yuchen Hao, and Yufei Ding.
+Wlb-llm: Workload-balanced 4d parallelism for large
+language model training, 2025. URLhttps://arxiv.
+org/abs/2503.17924.
+[49] Thomas Wolf, Lysandre Debut, Victor Sanh, Julien
+Chaumond, Clement Delangue, Anthony Moi, Perric
+Cistac, Clara Ma, Yacine Jernite, Julien Plu, Can-
+wen Xu, Teven Le Scao, Sylvain Gugger, Mariama
+Drame, Quentin Lhoest, and Alexander M. Rush.
+Transformers: State-of-the-Art Natural Language
+Processing. pages 38-45. Association for Computa-
+tional Linguistics, October 2020. URLhttps://www.
+aclweb.org/anthology/2020.emnlp-demos.6.
+[50] Tianyuan Wu, Lunxi Cao, Hanfeng Lu, Xiaoxiao
+Jiang, Yinghao Yu, Siran Yang, Guodong Yang,
+Jiamang Wang, Lin Qu, Liping Zhang, and Wei
+Wang. Adaptra: Straggler-resilient hybrid-parallel
+training with pipeline adaptation, 2025. URLhttps:
+//arxiv.org/abs/2504.19232.
+[51] Zhenliang Xue, Hanpeng Hu, Xing Chen, Yimin
+Jiang, Yixin Song, Zeyu Mi, Yibo Zhu, Daxin Jiang,
+Yubin Xia, and Haibo Chen. Pipeweaver: Addressing
+data dynamicity in large multimodal model training
+with dynamic interleaved pipeline, 2025. URLhttps:
+//arxiv.org/abs/2504.14145.
+[52] Yifan Yang, Zheshu Song, Jianheng Zhuo, Mingyu
+Cui, Jinpeng Li, Bo Yang, Yexing Du, Ziyang Ma,
+Xunying Liu, Ziyuan Wang, Ke Li, Shuai Fan, Kai
+Yu, Wei-Qiang Zhang, Guoguo Chen, and Xie Chen.
+Gigaspeech 2: An evolving, large-scale and multi-
+domain asr corpus for low-resource languages with
+automated crawling, transcription and refinement,
+2025. URLhttps://arxiv.org/abs/2406.11546.
+[53] Licheng Yu, Patrick Poirson, Shan Yang, Alexan-
+der C. Berg, and Tamara L. Berg. Modeling con-
+21
+
+text in referring expressions, 2016. URL https:
+//arxiv.org/abs/1608.00272.
+[54] Yu Zhang, Wei Han, James Qin, Yongqiang Wang,
+Ankur Bapna, Zhehuai Chen, Nanxin Chen, Bo Li,
+Vera Axelrod, Gary Wang, Zhong Meng, Ke Hu,
+Andrew Rosenberg, Rohit Prabhavalkar, Daniel S.
+Park, Parisa Haghani, Jason Riesa, Ginger Perng,
+Hagen Soltau, Trevor Strohman, Bhuvana Ram-
+abhadran, Tara Sainath, Pedro Moreno, Chung-
+Cheng Chiu, Johan Schalkwyk, Franoise Beaufays,
+and Yonghui Wu. Google usm: Scaling automatic
+speech recognition beyond 100 languages, 2023. URL
+https://arxiv.org/abs/2303.01037.
+[55] Zili Zhang, Yinmin Zhong, Ranchen Ming, Hanpeng
+Hu, Jianjian Sun, Zheng Ge, Yibo Zhu, and Xin Jin.
+Disttrain: Addressing model and data heterogeneity
+with disaggregated training for multimodal large
+language models. arXiv preprint arXiv:2408.04275,
+2024.
+[56] Juntao Zhao, Qi Lu, Wei Jia, Borui Wan, Lei Zuo,
+Junda Feng, Jianyu Jiang, Yangrui Chen, Shuaishuai
+Cao, Jialing He, Kaihua Jiang, Yuanzhe Hu, Shibiao
+Nong, Yanghua Peng, Haibin Lin, Xin Liu, and
+Chuan Wu. Overlord: Ultimate scaling of dataloader
+for multi-source large foundation model training,
+2025. URLhttps://arxiv.org/abs/2504.09844.
+[57] Yanli Zhao, Andrew Gu, Rohan Varma, Liang Luo,
+Chien-Chin Huang, Min Xu, Less Wright, Hamid
+Shojanazeri, Myle Ott, Sam Shleifer, et al. Pytorch
+fsdp: experiences on scaling fully sharded data par-
+allel. arXiv preprint arXiv:2304.11277, 2023.
+[58] Lianmin Zheng, Zhuohan Li, Hao Zhang, Yong-
+hao Zhuang, Zhifeng Chen, Yanping Huang, Yida
+Wang, Yuanzhong Xu, Danyang Zhuo, Eric P Xing,
+et al. Alpa: Automating inter-and intra-operator
+parallelism for distributed deep learning. In16th
+USENIX Symposium on Operating Systems Design
+and Implementation (OSDI 22), pages 559-578,
+2022.
+22

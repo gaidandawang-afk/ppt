@@ -1,0 +1,2062 @@
+Efficient and Adaptable Overlapping for Computation
+and Communication via Signaling and Reordering
+Ke Hong
+Tsinghua University, Infinigence-AI
+Xiuhong Li
+Infinigence-AI
+Minxu Liu
+Infinigence-AI
+Qiuli Mao
+Infinigence-AI
+Tianqi Wu
+Tsinghua University, Infinigence-AI
+Zixiao Huang
+Tsinghua University, Infinigence-AI
+Lufang Chen
+Infinigence-AI
+Zhong Wang
+Tsinghua University
+Yichong Zhang
+Tsinghua University
+Zhenhua Zhu
+Tsinghua University
+Guohao Dai
+Shanghai Jiao Tong University,
+Infinigence-AI
+Yu Wang
+Tsinghua University
+Abstract
+Generative models have achieved remarkable success across
+various applications, driving the demand for multi-GPU com-
+puting. Inter-GPU communication becomes a bottleneck in
+multi-GPU computing systems, particularly on consumer-
+grade GPUs. By exploiting concurrent hardware execution,
+overlapping computation and communication latency be-
+comes an effective technique for mitigating the communi-
+cation overhead. We identify that an efficient and adaptable
+overlapping design should satisfy (1) tile-wise overlapping to
+maximize the overlapping opportunity, (2) interference-free
+computation to maintain the original computational perfor-
+mance, and (3) communication agnosticism to reduce the
+development burden against varying communication prim-
+itives. Nevertheless, current designs fail to simultaneously
+optimize for all of those features.
+To address the issue, we propose an overlapping design,
+namedFlashOverlap, characterized by tile-wise overlapping,
+interference-free computation, and communication agnos-
+ticism.FlashOverlaputilizes a novel signaling mechanism:
+when part of the output finishes, the computation kernel
+sends a signal to trigger the communication of that part,
+while continuing the computation of the remaining part
+(interference-free computation). Consequently, the com-
+munication of the finished part and the computation of
+*Corresponding to Yu Wang <yu-wang@tsinghua.edu.cn>, Xiuhong Li
+<lixiuhong@infini-ai.com>, Guodao Dai <daiguohao@sjtu.edu.cn>.
+This work is licensed under a Creative Commons Attribution 4.0 Interna-
+tional License.
+EUROSYS ’26, Edinburgh, Scotland Uk
+©2026 Copyright held by the owner/author(s).
+ACM ISBN 979-8-4007-2212-7/26/04
+https://doi.org/10.1145/3767295.3769370
+the remaining part can be overlapped. On top of the sig-
+naling mechanism,FlashOverlapcomprises two key com-
+ponents: (1) the determination of the signaling timing to
+boost the overlap efficiency (tile-wise overlapping), and
+(2) a pre-communication reordering to create the contigu-
+ous address for finished data, enabling communication by
+simply calling NCCL [32] APIs (communication agnosti-
+cism), and a post-communication reordering to correct the
+data order. Experiments show thatFlashOverlapachieves up
+to 1.65× speedup through overlap, outperforming existing
+works in most cases. Code is available athttps://github.com/
+infinigence/FlashOverlap.
+CCS Concepts:•Computing methodologies → Paral-
+lel programming languages;Distributed programming
+languages;•Computer systems organization → Cloud
+computing.
+Keywords:Multi-GPU system, communication, overlap
+ACM Reference Format:
+Ke Hong, Xiuhong Li, Minxu Liu, Qiuli Mao, Tianqi Wu, Zixiao
+Huang, Lufang Chen, Zhong Wang, Yichong Zhang, Zhenhua Zhu,
+Guohao Dai, and Yu Wang. 2026. Efficient and Adaptable Over-
+lapping for Computation and Communication via Signaling and
+Reordering. InEuropean Conference on Computer Systems (EUROSYS
+’26), April 27–30, 2026, Edinburgh, Scotland Uk.ACM, New York, NY,
+USA, 18 pages.https://doi.org/10.1145/3767295.3769370
+1 Introduction
+In recent years, generative models have revolutionized vari-
+ous fields, powering applications including chatbots [9, 35,
+47], code assistants [6, 43], video generation [13, 45, 48, 53],
+and agent systems [ 14, 22]. To continuously enhance the
+intelligence capabilities of generative models, the number of
+parameters has dramatically increased,e.g., DeepSeek-V3 [9]
+contains 671B parameters. Meta has recently previewed its
+most powerful model, Llama 4 Behemoth [23], which scales
+arXiv:2504.19519v2  [cs.DC]  9 Oct 2025
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Hong et al.
+Comp.kernel
+Comp. kernelComm. kernel
+Comp.kernelComp.kernelComp.kernelComm.kernelComm.kernelComm.kernelComm.kernel
+Comp. & comm. fused kernel
+Comm.kernelComm.kernelComm.kernelComm.kernel
+Non-overlap
+(1)Decomposition-based
+(2)Fusion-based
+(3)Signaling-based (ours)Comp. kernelSignals
+Adaption burden
+Efficientandadaptable
+Inefficient
+Stream0
+Stream0Stream1
+Stream0
+Stream0Stream1 Time
+Figure 1.Overlapping methods. (1) Decomposition-based
+methods are easy to implement while yielding suboptimal
+overlapping efficiency, (2) fusion-based methods are efficient
+at the cost of high adaptation efforts, while (3) the proposed
+signaling-based method optimizes for both efficiency and
+easy adaptation.
+to 2T parameters. Computing devices, such as GPUs, typi-
+cally offer limited memory capacity, making it infeasible to
+accommodate those massive parameters on a single GPU for
+deploying generative models. Consequently, parameter par-
+titioning across multiple devices has become essential, typ-
+ically through tensor parallelism (TP), pipeline parallelism
+(PP), and expert parallelism (EP). Besides, the growing data
+volume necessitates data parallelism (DP) to enable multi-
+GPU computation. Such multi-GPU computing paradigms
+inevitably introduce non-negligible inter-GPU communica-
+tion overheads, primarily arising from collective commu-
+nication primitives such as AllReduce, ReduceScatter, and
+All-to-All. For deployment on consumer-grade GPUs, such
+as in local inference scenarios, the communication overhead
+is further exacerbated, as PCIe interconnection (typically
+offering 16-64 GB/s bidirectional bandwidth) serves as the
+primary communication channel between GPUs.
+Overlapping computation and communication has emerged
+as an effective technique to mitigate communication over-
+head. The core idea lies in executing computation with com-
+munication operations asynchronously, to fully exploit the
+heterogeneous hardware. In generative models, the computa-
+tion part is typically general matrix multiplication (GEMM),
+and is executed on the high-throughput Tensor Core, while
+the communication part utilizes specialized interconnection
+hardware such as NVLink [27]. Unfortunately, data depen-
+dency between computation and communication prevents
+the concurrent execution. To resolve the data dependency,
+two mainstream methods have been proposed, as shown
+in Fig. 1. (1) Decomposition-based method decomposes the
+output tensor of the computation into multiple subtensors,
+enabling asynchronous overlap between communication for
+Table 1.Comparison of existing works and our design.
+Tile-wise overlapping.Decomposition-based methods require
+contiguous data for library API communications, but a
+2D GEMM tile is inherently non-contiguous (stride= 𝑁 ).
+Interference-free computation.Decomposition-based methods
+fragment the original GEMM into smaller ones to interleave
+with communication, and fusion-based methods implement
+communication into the GEMM kernel.Communication ag-
+nosticism.Fusion-based methods necessitate adaptation ef-
+forts for the customized kernel.
+Method Tile-wise Interference-free Communication
+Overlapping Computation Agnosticism
+Decomposition-based × ×✓[5, 10, 15, 17, 49, 52]
+Fusion-based ✓× ×[4, 28, 41, 51, 54, 56]
+Signaling-based (ours)✓ ✓ ✓
+the 𝑘-th subtensor and computation for the(𝑘+ 1)-th subten-
+sor. The computation and communication of each subtensor
+form a pair of GEMM and communication kernels, which can
+be implemented by directly calling APIs such as cuBLAS [28]
+and NCCL [32], respectively. (2) Fusion-based method fuses
+the GEMM computation and the communication primitive
+into a single GPU kernel. In GEMM, a tile refers to a block
+of output data that is dispatched to streaming multiproces-
+sors (SMs) as a unit for computation, as shown in Fig. 2.
+The fusion-based method exploits the inter-tile computation
+and communication overlap by carefully scheduling their
+behaviors in the customized kernel.
+However, the two methods fail to jointly optimize for effi-
+ciency and adaptability. The inefficiency of the decomposition-
+based methods arises from two aspects. First, to ensure data
+contiguity for direct communication API calls, the decom-
+position is limited to only one dimension, otherwise the
+subtensor from the decomposition is not contiguous in ad-
+dress. Such a decomposition results in misalignment with
+the tile-based parallel paradigm for the GEMM, as a tile is
+inherently non-contiguous in address. Consequently, the
+decomposition-based method fails to exploit tile-wise fine-
+grained overlapping. Second, if the GEMM shape is insuffi-
+ciently large, the fragmented computation will fail to fully uti-
+lize the GPU computational resources, thereby negating the
+performance benefits of overlap. The fusion-based method re-
+quires prohibitive manual optimization requirements, which
+also arise from two aspects. First, fusion requires manually
+implemented communication primitives, failing to utilize
+the existing high-performance communication library such
+as NCCL [32]. Consequently, this method suffers from low
+generalizability: each communication primitive (AllReduce,
+ReduceScatter, etc.) demands a customized fusion implemen-
+tation. Second, when implemented within the same kernel,
+
+FlashOverlap EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+012345A
+B
+C
+024135W1
+SM0SM1 TimeW2W3
+M
+K
+N
+012345A
+B
+CM
+K
+N
+043215W1
+SM0SM1 TimeW2W3
+Without swizzling
+Swizzling size=2
+(a)Tiles in GEMM(b) Tile execution on SMs
+Figure 2.Tile partition and execution in GEMM.
+aligning the data granularity between computation and com-
+munication may require modifications to the computational
+logic or tiling strategies, potentially leading to performance
+degradation that necessitates further tuning.
+In this paper, we identify that an efficient and adaptable
+overlapping design should incorporate the following features.
+(1) Tile-wise overlapping. As tile is logically the minimum
+parallel data unit in the GEMM output, tile-wise overlapping
+maximizes the overlapping opportunity. (2) Interference-
+free computation. To maintain original computational per-
+formance, interference with GEMM, including segmenta-
+tion, tiling or logic changes, should be avoided. (3) Com-
+munication agnosticism. The design should be agnostic to
+the communication primitive, so that no repeated develop-
+ment efforts are spent in implementing the communication
+primitive. We categorize the existing works in Table 1. The
+decomposition-based methods fail to achieve tile-wise over-
+lapping and interference-free computation, while the fusion-
+based methods suffer from repeated GEMM tuning and com-
+munication primitive implementation efforts.
+We propose a novel signaling-based overlapping design
+namedFlashOverlapthat meets all three features. The core
+idea is utilizing signals to trigger communication without
+interrupting the GEMM computation process (interference-
+free computation). On top of that, our design comprises
+two key components. (1) We analyze and optimize the signal-
+ing timing to maximize the overlap efficiency. The signaling
+mechanism can send a signal for an individual completed tile
+in GEMM computation (tile-wise overlapping), and based
+on that, we explore the inherent wave pattern in GEMM
+execution, which means multiple tiles are finished nearly
+simultaneously as if they are in a wave. Therefore, we unveil
+the potential of using a wave instead of a tile as the unit
+of overlapping to enhance the bandwidth utilization with
+nearly no overlapping opportunity loss. (2) Furthermore, we
+introduce a pair of reorderings to address the issue caused
+by data contiguity. Specifically, the pre-communication re-
+ordering ensures the contiguous address of data ready for
+communication, which enables the direct NCCL [ 32] API
+calls for implementation (communication agnosticism).
+The post-communication reordering is carefully designed to
+correct the data order after the communication. To further
+enhance the performance of our design, we extend the sig-
+naling timing to be a tunable number of waves (denoted as a
+wave group in this paper), and further propose a predictive
+search method to find the optimal wave grouping solution
+in real time.
+In summary, this paper makes the following contributions:
+• We introduce a novel signaling-based design to achieve
+computation-communication overlap, which sends sig-
+nals from the GEMM kernel to trigger communication
+without interrupting the computation process.
+• Starting from the tile-wise signaling, we exploit the
+wave-wise signaling to enhance bandwidth utilization
+while maintaining the overlapping opportunity. We
+further enable the design to be tunable via wave group-
+ing, and propose a predictive search method to opti-
+mize the wave grouping selection.
+• We introduce a pair of reorderings before and after
+communication, with the former creating a contiguous
+data address for NCCL [32] API calling, and the latter
+correcting the data order. The overhead of reorderings
+is mitigated by kernel fusion.
+• We conduct experiments to evaluate the proposed de-
+sign with communication primitives including AllRe-
+duce, ReduceScatter, and All-to-All, with each tested
+under hundreds of GEMM sizes. We also evaluate
+the design in the inference and training tasks with
+typical generative models. The results demonstrate
+that our design achieves up to 1.65× speedup through
+computation-communication overlap, and is effective
+in end-to-end inference and training.
+2 Background
+In this section, we elaborate on the characteristics of the
+GEMM computation and the existing inter-GPU commu-
+nication implementations on modern GPUs. Subsequently,
+we demonstrate that the pattern of GEMM computation fol-
+lowed by data-dependent communication can be commonly
+found in both training and inference of generative models,
+emerging as one of the primary bottlenecks for improving ef-
+ficiency in multi-GPU computing systems. Based on that, we
+present a comprehensive survey and comparative analysis
+of prior works for computation-communication overlap.
+2.1 General Matrix Multiplication
+2.1.1 Wave Pattern in GEMM.As the core operator in
+neural networks, general matrix multiplication (GEMM) can
+be formulated as 𝐴𝑀×𝐾 ×𝐵 𝐾×𝑁 =𝐶 𝑀×𝑁 , where 𝑀, 𝑁 , 𝐾
+collaboratively represent the GEMM size. Modern GPUs con-
+sist of multiple streaming multiprocessors (SMs) [26], where
+each SM contains independent computational and on-chip
+memory resources. To exploit the parallel execution across
+SMs, a GEMM workload is partitioned into tiles distributed
+across SMs. The output matrix 𝐶 is partitioned into tiles,
+with each tile’s workload including the corresponding data
+loading and computation from the input matrices 𝐴 and 𝐵.
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Hong et al.
+0.00.40.81.2
+01282563845120.00.40.81.2
+0128256384512
+Time (ms)
+Time (ms)
+Tile indexReordered tile index(a)Without reordering when swizzling_size=3(b) With reordering inour design
+Figure 3.Wave pattern in GEMM execution. Each point in
+(a) and (b) represents the corresponding completion time of
+each tile, and the time is captured by the global timer [33].
+Those tiles are scheduled across different SMs for parallel
+execution. A concrete example is illustrated in Fig. 2, where
+six tiles are distributed across two SMs. Consequently, the
+tile execution follows a specific sequential order. Notably, the
+completion time of the tiles exhibits a distinct wave pattern.
+A wave is defined as a set of concurrently executed tiles [36].
+As shown in Fig. 3, we record the completion time of each tile
+in a GEMM (𝑀= 2048, 𝑁=𝐾= 8192) on an RTX 4090 GPU,
+and the tile completion time can be distinctly categorized
+into four distinct waves, which is consistent with the result
+of dividing tile number (512) by SM number (128). Further-
+more, we observe that the completion order of tiles does not
+align with the memory address (represented by tile index),
+if the block swizzling is applied, as detailed in Sec.2.1.2.
+2.1.2 Block swizzling.The tile execution order in GEMM
+is influenced by techniques such as block swizzling [ 25].
+Block swizzling refers to scheduling tiles onto SMs in a swiz-
+zling manner for enhanced memory access efficiency, as
+depicted in Fig. 2(b). The address discontiguity in a wave
+prevents early-finished tiles from being promptly communi-
+cated. To address the mismatch and enable tile-wise overlap-
+ping, we introduce the data reordering technique, which is
+described in Sec. 3.3.
+2.1.3 Main Loop and Epilogue.The execution of a GEMM
+involves the main loop and the epilogue. The main loop per-
+forms the core multiply-accumulate operations and accounts
+for the majority of the GEMM duration, while the epilogue
+refers to element-wise operation (e.g., ReLU, SiLU, or bias ad-
+dition) performed after matrix multiplication. Those element-
+wise operation is typically fused with the preceding matrix
+multiplication into a single GPU kernel [7], thereby eliminat-
+ing redundant memory accesses and kernel launch overhead.
+2.2 Inter-GPU Communication
+The underlying behaviours of inter-GPU communication
+vary significantly across different hardware configurations
+(intra-node or inter-node, via NVLink [ 27], PCIe [ 40], or
+0%20 %40 %60 %80 %10 0%1
+2
+3
+4Llama3-70B(inference, TP=8)
+Mixtral-8x7B(training, EP=8)
+Step-Video-T2V(inference, TP=4)Llama2-7B(training, TP=4, PP=2)
+GEMM + ARGEMM + RSGEMM + A2AOthers8.8%8.9%9.9%8.7%7.9%5.5%8.5%10.3%14.3%35.8%
+prefilldecode
+forwardbackwardforwardbackward
+8.0%15.7%
+Figure 4.Typical time portion of "GEMM + X" in inference
+and training. All profilings are on A800 GPUs.
+InfiniBand [31], etc.). Aimed at hiding the interconnect hard-
+ware complexities from users, libraries such as the NVIDIA
+collective communications library (NCCL) [32] provide high-
+level APIs for various communication primitives. NCCL sup-
+ports encapsulated collective communication primitives in-
+cluding AllReduce, AllGather, and ReduceScatter, as well as
+point-to-point send/receive operations, which can be used
+for constructing the All-to-All primitive. Besides the conve-
+nience, NCCL also optimizes efficiency for communication,
+such as implementing the RING algorithm [ 38] for better
+bandwidth efficiency. The communication agnostism enables
+our design to leverage NCCL through standard API calls di-
+rectly. Note that other libraries such as MSCCLang [8] and
+DeepEP [10] are achieving similar functionality, and can also
+be seamlessly integrated into our design through API calls.
+2.3 Computation and Data-Dependent
+Communication
+In multi-GPU computing systems, each GPU is responsible
+for only part of the computation, thereby necessitating com-
+munication for data exchange and synchronization. Such a
+pattern is highly prevalent, as illustrated as follows:
+2.3.1 GEMM followed by AllReduce (GEMM+AR).Ap-
+plying parallelism methods to model inference or training
+frequently triggers an AllReduce primitive after a GEMM.
+Specifically, the tensor parallelism (TP) needs an AllReduce
+operation to reduce the GEMM partial results from all the
+GPUs in the parallel group [ 44], and the data parallelism
+(DP) uses an AllReduce operation to compute gradient sum-
+mation across all GPUs [21]. GEMM+AR is widely utilized,
+but it incurs significant communication overhead due to the
+high complexity of the AllReduce primitive. We test typical
+scenarios with TP including LLM serving and text-to-video
+(T2V) generation, and the latency breakdown in Fig. 4 shows
+GEMM+AR occupies 31.6%-42.2% of the end-to-end duration.
+2.3.2 GEMM followed by ReduceScatter (GEMM+RS).
+In model training with TP, AllReduce is typically decom-
+posed into a ReduceScatter and an AllGather, and the Re-
+duceScatter and its preceding GEMM form a GEMM+RS
+pattern. Besides, the backward pass of fully shared data
+
+FlashOverlap EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+parallelism (FSDP) performs ReduceScatter on weight gra-
+dients after GEMM computation [ 55]. As shown in Fig. 4,
+GEMM+RS takes roughly 30% of the end-to-end time in train-
+ing a Llama2-7B model.
+2.3.3 GEMM followed by All-to-All (GEMM+A2A).The
+widely adopted Mixture-of-Experts (MoE) models [20] typ-
+ically employ expert parallelism (EP) to distribute experts
+across multiple GPUs. In this paradigm, as data is dynami-
+cally routed to specific experts on particular GPUs, an All-
+to-All communication operation is necessary to transfer the
+processed data back to the original GPUs after expert com-
+putation. Specifically, the MoE part contains linear layers,
+which leads to the GEMM+A2A pattern. Notably, the dy-
+namic routing mechanism creates inherent workload imbal-
+ance among GPUs, exacerbating the communication over-
+head. To quantify such an overhead, we profile the train-
+ing of a Mixtral-8x7B model and observe that GEMM+A2A
+achieves over 40% of the overall latency.
+2.4 Related Works
+Prior research has extensively investigated the overlapping
+technique to mitigate communication bottlenecks in multi-
+GPU computing systems. Regarding overlapping techniques,
+existing works can broadly be classified into two categories:
+(1) overlapping data-dependent computation and commu-
+nication, and (2) leveraging existing multiple dataflows to en-
+able overlap. For the first category concerning data-dependent
+computation and communication, decomposition-based and
+fusion-based methods are the predominant approaches.
+2.4.1 Decomposition-based Method.In CoCoNet [ 15],
+the authors point out the importance of scheduling com-
+putation order to align with the communication order, and
+further design a compiler-based approach to automatically
+generate efficient GPU kernels that coordinate computation
+and communication. [52] also utilizes a compiler-based ap-
+proach, introducing a cost model to handle the trade-offs
+between overlapping opportunity and communication seg-
+mentation. Domino [49], Async-TP [42], and MegaScale [17]
+have applied the decomposition-based method to LLM train-
+ing in practice. Centauri [ 5] builds a comprehensive com-
+munication partition space and performs hierarchical sched-
+uling to maximize overlapping efficiency in LLM training.
+While careful optimization of decomposition strategies (e.g.,
+decomposition granularity and dimension) enhance perfor-
+mance, decomposition-based methods fundamentally cannot
+achieve tile-wise overlapping, and hence the potential im-
+provement remains limited.
+2.4.2 Fusion-based Method.In [ 41], the AMD team de-
+signs the fusion paradigms of embedding+All-to-All, gen-
+eral matrix-vector multiplication (GEMV)+AllReduce, and
+GEMM+All-to-All on AMD GPUs. FLUX [4] optimizes for
+TP, fusing the communication primitive into the beginning
+Table 2.Notation description.
+Notation Description
+𝑀 Input dimension in a GEMM
+𝑁 Output dimension in a GEMM
+𝐾 Accumulation dimension in a GEMM
+𝑇 Number of waves
+𝑃 Number of wave groups
+𝑊𝑖 The𝑖-th wave
+𝐺𝑗 The𝑗-th wave group
+or end of the highly optimized GEMM kernel at the tile level,
+by sharing the address used in remote access. Comet [ 54]
+introduces a thread block specialized kernel to implement
+the computation-communication overlap for MoE layers, dis-
+tributing computation and communication to different SMs
+for parallel execution, where the SM ratio between the two
+operations can be adjusted for better efficiency. To reduce
+the development effort, TileLink [56] introduces a compiler-
+based approach to automatically generate the overlapping
+GPU kernel using tile-centric primitives. NVIDIA also de-
+velops cuBLASMp [ 28] to support such fusion. Although
+implementation details differ, fusion-based methods univer-
+sally adopt tile-wise overlapping to achieve improved over-
+lapping efficiency. However, kernel fusion creates new de-
+mands for communication implementation and optimization,
+and necessitates logic or tiling changes when coordinating
+computation and communication pipelines. Besides, T3 [39]
+explores fine-grained fusion under non-invasive GEMM mod-
+ifications, tracking the progress of tiles to trigger commu-
+nication. However, T3 relies on a specific hardware design
+and is evaluated in simulation, which still faces challenges
+in real systems.
+2.4.3 Multi-dataflow Scheduling.Another line of re-
+search [9, 12, 16, 50, 57] exploits multi-dataflow scheduling to
+achieve overlap. Those works exploit inherent parallel data
+dependencies (i.e., multi-dataflows), including those between
+forward and backward passes, among MoE experts, and be-
+tween weight and activation gradients during backpropa-
+gation, to achieve computation and communication over-
+lap across different dataflows. Compared to multi-dataflow
+scheduling methods, the decomposition-based and fusion-
+based methods target data-dependent overlap between com-
+putation and communication, involving only the communica-
+tion operator and its adjacent computation operator, which
+is also the focus of this work.FlashOverlapmaintains orthog-
+onal compatibility with multi-dataflow scheduling methods
+to expand design space, potentially enabling computation-
+communication overlap within individual dataflows.
+3 System Design
+In this section, we introduce the system design ofFlashOver-
+lap. Following the overview, we present detailed descriptions
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Hong et al.
+012345A
+B
+Main loop
+C
+Epilogue
+05
+05050505
+012345A
+B
+Main loop
+C
+0524
+012345
+05050505
+012345A
+B
+C
+13131313
+052413
+052413
+ReorderReorderReorder Reorder
+EpilogueMain loopEpilogue
+Inter-GPU Comm.(G3)
+Wait for Computation
+Stall for Communication
+13131313
+24242424
+24242424
+Inter-GPU Comm.(G2)
+SignalSignal
+Inter-GPU Comm.(G1)
+Signal
+Element-wise operator fused with remappingGEMM computation (G3)GEMM computation (G2)GEMM computation (G1)
+ComputationGPU kernelCommunicationGPU kernelG1 = (         ,        ) 05G2 = (         ,        ) 24G3 = (         ,        ) 13
+Timeline
+0 ⟶05 ⟶1
+Mapping Table 2 ⟶24 ⟶3
+Mapping Table 1 ⟶43 ⟶5
+Mapping Table
+0 ⟶01 ⟶42 ⟶23 ⟶54 ⟶35 ⟶1
+Mapping Table
+Idle
+G12G20G30
+Counting Table G12G22G30
+Counting Table G12G22G32
+Counting Table
+Figure 5.System overview. The GEMM computation is executed within one GPU kernel, and when each group ( 𝐺1, 𝐺2, or 𝐺3)
+of tiles finishes, it first reorders the tiles in the group to contiguous addresses, and then signals to trigger the corresponding
+inter-GPU communication of the group. To correct the order, the tiles are reordered back when communication finishes.
+of the two core technologies: signaling and reordering. First,
+we revisit the design motivation behind each technique, then
+systematically clarify its respective challenge, insight, and
+approach. In the end, we describe the design space for per-
+formance tuning.
+3.1 Overview
+Fig. 5 illustrates the overview of the proposed design. The
+GEMM computation remains a single GPU kernel with the
+proposed overlapping design, sending signals to trigger com-
+munication. Considering data dependency, the signal ensures
+that the communicated tiles finish the corresponding GEMM
+computation. Moreover, a pair of reordering operations is in-
+troduced to create contiguous addresses for communication
+and to correct the data order.
+3.2 Signaling
+3.2.1 Motivation: Data Dependency.The signaling mech-
+anism is proposed to track the fully computed data that
+is ready for communication without bringing interference
+to the GEMM computation. In decomposition-based meth-
+ods [5, 10, 15, 17, 49, 52], the communication of a subtensor
+is directly triggered upon completion of the corresponding
+GEMM computation. Fusion-based methods [4, 28, 41, 51, 54,
+56] employ instruction scheduling to chain the dependent
+computation and communication operations. However, both
+methods bring interference to the native GEMM computa-
+tion, as demonstrated in Sec. 1. To avoid such interference,
+ideally, when a certain part of the data finishes GEMM com-
+putation, a signal with negligible overhead is used to initiate
+the corresponding communication while the GEMM kernel
+continues the computation. In this way, the signal chains
+the data dependency without computation interference and
+handcrafted communication implementation.
+3.2.2 Challenge: Signaling Timing.It is challenging to
+determine the timing of signaling for communication, as a
+higher opportunity of overlapping does not equal a higher
+speedup. As mentioned in Sec. 1, a tile is the minimal parallel
+data unit in GEMM output and brings the maximum overlap-
+ping opportunity. However, directly triggering communica-
+tion for each finished tile leads to significant communication
+fragmentation. The latency of tile-by-tile communication
+can be excessive, emerging as the bottleneck that invalidates
+the overlap. Fig. 8 depicts the bandwidth curves varying
+with the data amount on RTX 4090 and A100 GPUs, and we
+discover a sharp degradation when the data amount falls
+below a certain threshold. Taking the AllReduce primitive
+on four RTX 4090 GPUs as an example, the communication
+of a tile (192KB) yields only 13% of the bandwidth utilization.
+Therefore, considering the trade-off between overlapping op-
+portunities and communication segmentation, the signaling
+timing necessitates further optimization.
+3.2.3 Insight: from Tile to Wave, from Wave to Group.
+Instead of signaling for a tile, the proposed mechanism
+signals for a wave of tiles together. As detailed in Sec. 2,
+we investigate the wave pattern in GEMMs. The wave pat-
+tern denotes that certain tiles (i.e.,a wave) are completed
+nearly simultaneously, typically within 5% of a wave du-
+ration. Therefore, the tile-wise signaling is not necessary,
+
+FlashOverlap EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+012345A
+B
+C
+012345A
+B
+C
+012345A
+B
+C
+GEMM computation (G1) GEMM computation (G2)GEMM computation (G3)
+G12G20G30
+02461357W1
+SM0SM1 TimeW2W3
+021543W1
+SM0SM1 TimelineW2W3
+Computation kernelCommunication kernel
+Computation GPU kernel
+Communication GPU kernel
+G12G22G30G12G24G30G10G20G30
+Counting Table
+W1W2W3
+Counting TableCounting Table
+W4
+G1= {W1} = {0, 1},            G2= {W2, W3} = {2, 3, 4, 5},   G3= {W4} = {6, 7},          W4
+|G1|=2|G2|=4|G3|=2 W4
+W1 W2W3
+G12G24G32
+Counting TableCounting TableSignalingMechanism
+Group informationWave pattern in GEMM
+Figure 6.Group-wise tile counting for signaling.
+and we can directly use a wave of tiles for signaling to trig-
+ger the communication, which yields essentially the same
+overlapping opportunity and better bandwidth utilization.
+Furthermore, we observe that static wave-wise signaling
+is not optimal against workload variety. A trade-off exists
+between smaller but immediate communication and larger
+but delayed communication. Thus, we design the signaling
+timing to be tunable and define the wave group on top of
+the waves. A group 𝐺 includes |𝐺| ≥ 1waves, and the cor-
+responding communication starts after each group finishes
+the GEMM computation. The size of each group is tunable.
+3.2.4 Approach: Group-wise Tile Counting.We intro-
+duce a counting table to track the completion of tiles, and the
+finished tiles are recorded separately by groups. Specifically,
+the counting table is of size𝑃, indicating the tiles are divided
+into 𝑃 different groups (𝐺1, 𝐺2, ..., 𝐺𝑃). The 𝑗-th number in
+the counting table is atomically added by 1 when a tile in
+𝐺 𝑗 (𝑗≤𝑃) is finished. Once the 𝑗-th number reaches |𝐺 𝑗 |,
+the communication of 𝐺 𝑗 starts. We simply use the tile index
+to identify which group a tile belongs to.
+As shown in Fig. 6, there are 3 groups ( 𝐺1, 𝐺2, 𝐺3), with
+each including tiles of 1 or 2 waves. The counting table is
+initialized to all zeros. When the first wave𝑊1 finishes, tile 0
+and 1 are recorded for 𝐺1 in the table. The counting number
+reaches 𝐺1 = 2, thereby signaling the communication of the
+tiles in 𝐺1 (also 𝑊1) to start. For 𝐺2 with 2 waves (4 tiles), the
+communication holds until the counting number reaches 4,
+and all four tiles are communicated together. The behavior
+of𝐺 3 is the same as that of𝐺 1.
+3.3 Reordering
+3.3.1 Motivation: Contiguous Address for Communi-
+cation.A single inter-GPU communication behavior through
+calling the NCCL [ 32] library necessitates contiguous ad-
+dresses for both the sending and receiving buffers. To enable
+flexible communication of tiles, both the intra-tile and inter-
+tile data that are communicated together should be reordered
+into a contiguous address.
+3.3.2 Challenge: Irregular Tile Execution Order.Be-
+sides the intra-tile data being inherently non-contiguous, the
+inter-tile execution order tends to be irregular in GEMMs.
+The underlying reason for such irregularity is the application
+of block swizzling [25], which is an optimized technique for
+GEMM performance. Block swizzling schedules the tiles onto
+GPU blocks in a swizzling manner for enhanced memory ac-
+cess efficiency. Fig. 2 (b) shows a typical tile execution order
+with swizzling size = 2. After the first wave 𝑊1, the finished
+tiles 0 and 2 do not form a contiguous data block. Therefore,
+the challenge lies in achieving both intra-tile and inter-tile
+data contiguity within a wave group through reordering,
+while ensuring communication correctness.
+3.3.3 Insight: Data Order Can be Incorrect.The correct
+data order is not strictly required for inter-GPU communi-
+cation, which allows us to reorder those incontiguous tiles
+to form a large and contiguous data block. (1) AllReduce.
+The requirement is to maintain consistent tile order across
+all GPUs, while this tile order can be entirely different from
+that in the original GEMM output matrix without affecting
+the correctness of communication. (2) ReduceScatter. The
+tensor is reduced and uniformly sliced along the row dimen-
+sion to be distributed onto different GPUs. We emphasize
+that the GPU assignment for each row is not essential, as
+ReduceScatter is typically paired with AllGather, and all the
+rows are aggregated by the subsequent AllGather. However,
+it is necessary to guarantee that each row resides entirely
+on a specific GPU, so that it can properly compute element-
+wise operations (e.g., normalization) before AllGather. Based
+on that, the core idea is to allow mismatched row order-
+ing to gain more overlapping opportunities. Assuming tile
+0 and tile 1 in Fig. 7 (b) are in the first wave, under the Re-
+duceScatter primitive, they are both assigned to GPU 0. Such
+a situation prevents the early ReduceScatter communication
+on tiles 0 and 1, leading to a shrunk overlap opportunity.
+(3) All-to-All. The data division across different GPUs is at
+the token (i.e., row) level, and a row is specifically dedicated
+to a determined GPU. To conclude, although communica-
+tion primitives bring some limitations on the data order for
+communication correctness, there is still space remaining
+for reordering.
+3.3.4 Approach: Execution-Order-Aware Reordering.
+As shown in Fig. 7 (d)-(f), to ensure intra-tile data contiguity,
+the reordered output is first reshaped into a column of tiles
+(row major) before communication. For the inter-tile data
+contiguity, the tile indices are reordered based on their ex-
+ecution order, and we introduce a mapping table to record
+the index mapping.
+(1) AllReduce. The tiles in the early finished wave are
+reordered to be in the front, and the tiles within the same
+wave are reordered to be together. The relative index order of
+tiles within the same wave can be random, as those tiles are
+always communicated together. Fig. 7 (d) shows an example
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Hong et al.
+0123 03Reorder
+0 ⟶03 ⟶1Mapping Table
+0123 03
+0 ⟶03 ⟶1Mapping Table
+0123
+0123
+0123
+0-0 ⟶03-0 ⟶1Mapping Table
+0-0
+3-10-13-00-03-0
+0-1 ⟶23-1 ⟶3
+0123
+0-0 ⟶03-0 ⟶1Mapping Table
+0-0
+3-10-13-0
+0-1 ⟶23-1 ⟶3
+0-1
+GEMMoutput03
+03
+AllReduce
+0123
+Mapping Table0-1 ⟶03-0 ⟶1
+01
+Mapping Table
+3-00-00-23-1
+0-20-00-1
+0-0
+ReduceScatter
+0-13-2
+GPU 0
+GPU 1
+Element-wise op. output
+Element-wise op. output
+Tile
+GEMMoutput
+Subtile
+3-0
+Subtoken
+All-to-All
+GPU 0
+GPU 1
+GPU 0
+GPU 1
+3-2 ⟶20-0 ⟶30-2 ⟶43-1 ⟶5
+0-2 ⟶03-0 ⟶10-0 ⟶20-1 ⟶3
+GEMMoutput
+GEMMoutput
+GEMMoutput
+GEMMoutput
+Element-wise op. output
+Element-wise op. output
+Element-wise op. output
+Element-wise op. output
+(d) AllReducewith reordering(e) ReduceScatterwith reordering and AllGather(f) All-to-All with reordering
+01230123
+01230123
+01230123
+01
+23
+01230123AllReduceReduceScatter All-to-All
+230-13-13-1
+3-0
+All-Gather
+0123
+0123
+Reorder
+ReorderReorder
+All-GatherReorder
+ReorderReorder
+Reorder0-03-00-13-1
+3-03-10-00-1
+0123
+0123
+RowExchange
+RowExchange
+0-13-03-20-23-0
+0-23-10-00-1
+0-0Reorder
+Reorder
+Reorder
+Reorder0-13-03-23-00-2
+0-00-23-10-10-0
+0-00-23-10-10-0
+0-13-03-23-00-201
+23
+Element-wise op.Element-wise op.(a) Original AllReduce(b) Original ReduceScatteraccompanied by AllGather(c) Original All-to-All
+GPU 0
+GPU 1
+GPU 0
+GPU 1
+GPU 0
+GPU 1
+t1t0
+t3t2t4t5
+t1t0
+t3t2 t2t0
+t0t4t1
+t3t1
+t2t5t3
+Element-wise op. output
+Element-wise op. output
+t1t0
+t3t2t4t5
+t1t0
+t3t2 t2t0
+t0t4t1
+t3t1
+t2t5t3
+1-02-0
+1-12-1
+1-02-01-12-1
+1-02-01-12-1
+1-12-02-21-22-0
+1-01-22-11-01-1
+1-12-02-21-22-01-01-22-11-01-1
+Figure 7.Pre-communication and post-communication reordering patterns under different communication primitives.
+where the reordered indices of tile 0 and tile 3 are 0 and 1,
+respectively. Such an indexing method is generally useful
+for all primitives. Through a pair of reorderings, the output
+in Fig. 7 (d) is the same as that in Fig. 7 (a).
+(2) ReduceScatter. To ensure a row is complete on a specific
+GPU, each tile is first split equally across the row dimension
+to form subtiles as many as GPU number. Instead of a tile,
+a subtile is utilized as the reordering unit. In this way, no
+matter how the tiles are assigned to GPUs, the 𝑘-th subtile
+within a tile always resides on the 𝑘-th GPU at the end, and
+all of those 𝑘-th subtiles form complete rows. Note that the
+mapping table should be adjusted accordingly, as shown in
+Fig. 7 (b). Although such reordering leads to row assignment
+changes compared to the original ReduceScatter in Fig. 7
+(b), the subsequent AllGather aggregates the rows together,
+and the row order can be corrected by a local row exchange.
+The row exchange needs no mapping table, as it is simply
+a block cyclic permutation, which can also be seamlessly
+fused into element-wise kernels. Alternatively, if the row
+order has no impact on subsequent processing, the exchange
+step can be safely eliminated. In this way, the element-wise
+operation before AllGather is properly computed, as each
+row is complete on a single GPU.
+(3) All-to-All. Each tile is split by the token (i.e., row) to
+form subtokens. We introduce a specific memory pool for
+each destination GPU to exclusively store the corresponding
+subtokens, so that the subtokens are communicated to their
+destination GPUs and form the complete tokens at the end.
+Within each memory pool, the subtokens are still reordered
+based on the execution order. When a wave group finishes
+computation and sends the signal, the communication for
+all the subtokens in all the memory pools starts, with the
+subtokens in each pool being sent to the destination GPU.
+Computation GPU kernelCommunication GPU kernelTime
+Head latencyOverlap latencyTail latency
+G1G2G3
+G2G3G1
+0200400600800
+0256512768102 4Data Size (MB)
+tp(G2)tm(G2)tm(G2)Latency =tp(G1)+++
+020406080
+0326496128
+Bandwidth (GB/s)Data Size (MB)(a) 4 ×RTX 4090 (PCIe) (b) 4 ×A800 (NVLink)
+Tensor: 8192×8192, half,AllReuceTensor: 1024×4096, half,AllReuce
+Figure 8.Bandwidth curve varying with data size. The red
+spots are the borderline facing bandwidth degradation.
+The two reorderings ensure the output in Fig. 7 (c) is the
+same as that in Fig. 7 (f), where𝑡 𝑖 denotes the𝑖-th token.
+The pre-communication reordering is fused into the GEMM,
+involving only the epilogue without interrupting the main
+loop. After the communication, we need a reordering opera-
+tion to restore the original data order, which can be seam-
+lessly fused into the subsequent element-wise kernel. Specif-
+ically, instead of directly storing/loading data (tile, subtile,
+or subtoken) based on the original index, the fused kernel
+stores/loads data based on the reordered index. Since the
+mapping table’s size is negligible compared to the input ma-
+trix, it brings nearly no extra memory access. Although the
+access pattern is changed, the memory efficiency is well pre-
+served due to the guaranteed locality of sufficiently contigu-
+ous data. We provide a comprehensive quantitative analysis
+of the associated overhead in Sec. 6.6.
+3.4 Design Space
+The design is characterized by the tunable configuration of
+wave grouping to optimize the overlapping performance. We
+formulate a binary discrete decision optimization problem,
+and the optimization objective is to minimize the latency
+
+FlashOverlap EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+T=5, 2T-1=16 choices
+0101010
+W1W2W3W4W5 101
+G1
+G2
+G3
+ComputationGPU kernel
+Communication GPU kernelTime
+W1W2W3W4W5
+W1W2W3W4W5Wave partition = (1, 2, 2)
+G1= {W1}, G2= {W2, W3}, G3= {W4,W5}Partition = (1,                   2,                       2)
+Signal
+0101010
+W1W2W3W4W5 101
+G1
+G2
+G3
+Wave partition = (1, 2, 2)
+0100110
+W1W2W3W4W5011
+G1
+G2
+Wave partition = (2, 3)
+…
+Figure 9.Design space of wave group partitions.
+after overlap. After each wave, the tiles can be decided to be
+communicated (denoted as "1") or not (denoted as "0"). The
+last wave is the exception, as all the accumulated tiles must
+be communicated. Assuming there are 𝑇 waves, the design
+space is of size2 𝑇−1 . Consider the first example in Fig. 9, we
+choose to conduct communication after 𝑊1,𝑊 3 and 𝑊5, thus
+deriving the wave group partition of(1, 2, 2). The group sizes
+are |𝐺1|= 1,|𝐺 2|= 2,|𝐺 3|= 2, respectively. In the second
+example, the communication is triggered after 𝑊2 and 𝑊5,
+with the wave group partition being(2,3). Such a partition
+leads to two groups with sizes of 2 and 3, respectively.
+4 Real-Time Tuning
+In this section, we first introduce the predictive search method
+applied in real-time searching for the wave group partition,
+then describe the whole tuning algorithm for our design.
+4.1 Predictive Search
+We introduce a predictive search method for the tunable
+wave grouping. The proposed method reduces the design
+space based on some prior knowledge, and then replaces the
+online profiling with a latency predictor, which enables the
+generation of the optimal wave group partition in real time.
+4.1.1 Motivation: Tuning is Necessary.Tuning the wave
+group partition is essential for the performance. We take
+a group containing only a wave as the baseline partition.
+Theoretically, the baseline partition achieves the most fine-
+grained overlapping. However, we conduct experiments and
+discover that it fails to deliver the optimal performance in
+most cases. Specifically, among over 50 GEMM sizes tested
+with the AllReduce primitive on four RTX 4090 GPUs, only
+4% point to the baseline partition under exhaustive search.
+Employing the baseline partition leads to an average of
+17.34% performance degradation. Fundamentally, such degra-
+dation results from the under-utilized bandwidth due to seg-
+mented communication, and the overhead of frequent API
+calls, which collectively become the performance bottleneck
+when communication latency dominates.
+4.1.2 Challenge: Tuning Overhead.The original tuning
+design space is of size2 𝑇−1 , with each partition candidate
+requiring an online execution to select the optimal, thus
+leading to non-negligible tuning overhead. A typical GEMM
+output size 𝑀= 4096, 𝑁= 8192, 𝐾= 7168in computing
+generative models yields 8 waves ( 𝑇 =8) when computed
+on an NVIDIA RTX 4090 GPU, equaling a design space of
+128 candidates. The online execution takes approximately
+5 ms, and the profiling typically includes 10 warm-up and
+100 timing tests to mitigate the measurement fluctuations.
+Therefore, the online profiling takes more than 1 minute
+(>100× of model forwarding latency), which is unacceptable
+for end-to-end performance.
+4.1.3 Insight: Overlap Latency Analysis.The design
+space can be reduced based on prior knowledge, and the
+online profiling can be replaced by a predictor that predicts
+the latency. Considering the composition of the latency with
+overlap, the overlap part occupies the middle part of the
+timeline, and hence, the head and tail parts of the timeline
+are influential. The head and the tail are determined by the
+first and the last group sizes, respectively. Thus, both the
+first and the last group sizes are preferred not to be too large,
+to avoid the cold start and the long tail. The design space
+can be reduced by leveraging such a principle.
+Furthermore, instead of online profiling, we can design
+an accurate latency predictor for the searching process. To
+achieve high prediction accuracy, the separate latency of
+each operation after overlap needs analysis. (1) Computation.
+Since the main loop in GEMM is well preserved, the latency is
+mainly affected by the computational resource contention. (2)
+Communication. The influential factor is the communication
+segmentation, leading to a prolonged latency. Based on that,
+the wave group partition further decides the overlap pattern.
+4.1.4 Approach: Design Space Pruning and Predictive
+Search.The proposed search method constrains the sizes of
+the first and last groups to prune the design space, and applies
+a latency predictor in the searching process. Specifically,
+setting |𝐺1| ≤𝑆 1 and |𝐺𝑃 | ≤𝑆 𝑃, the design space size reduced
+toO (2 𝑇−2 ). We use𝑆 1 =2and𝑆 𝑃 =4for evaluation.
+Since our design sets a higher priority for the communi-
+cation kernel, once the SM number occupied by the com-
+munication primitive is determined, the remaining SMs are
+available for the GEMM computation. Considering that the
+utilized SMs become fewer, the latency of GEMM computa-
+tion after overlap is derived by adjusting the original latency
+according to the updated wave number. We estimate the com-
+munication latency based on the bandwidth curve that varies
+with data amount, which is depicted in Fig. 8. Specifically,
+the communication latency of each group is predicted with
+its containing data amount as the input, and the total com-
+munication latency is the sum of all. The detailed predicting
+method is illustrated in Alg. 1.
+4.2 Tuning Algorithm
+As shown in Alg. 1, the tuning algorithm can be divided into
+the offline and online stages. After deployment, the model
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Hong et al.
+Algorithm 1Grouping tuning algorithm
+Input:𝑀,𝑁,𝐾# GEMM size,comm_op# communication
+primitive,gpu# GPU hardware
+1:# Offline: get GEMM configuration
+2:gemm_config←get_config(𝑀,𝑁,𝐾,gpu)
+3:𝑇← gemm_config.tile_num/ (gpu.sm_num-
+comm_op.sm_num)
+4:# Offline: get the (data size, bandwidth) curve
+5:bdw_curve←sample_bandwidth(comm_op,gpu)
+6:# Online: tuning wave grouping partition
+7:candidates←get_candidiates(𝑇)
+8:𝑡 min ← +∞
+9:for𝑮incandidatesdo
+10:𝑡 acc
+𝑝 ←0,𝑡 acc
+𝑚 ←0
+11:for𝑖, 𝐺 𝑖 inenumerate (𝑮)do
+12: # Interpolate the comm. latency of the last group
+13:data_size←get_data_size(𝐺 𝑖−1 )
+14:𝑡 𝑚 ←interp_latency(bdw_curve,data_size)
+15:# Calculate computation latency of this group
+16:𝑡 𝑝 ←gemm_config.duration/𝑇× |𝐺 𝑖 |
+17:# Latency accumulation
+18:𝑡 acc
+𝑚 ←max(𝑡 acc
+𝑝 ,𝑡 acc
+𝑚 ) +𝑡 𝑚,𝑡 acc
+𝑝 ←𝑡 acc
+𝑝 +𝑡 𝑝
+19:end for
+20: # Add the communication latency of the final group
+21:data_size←get_data_size(𝐺 −1)
+22:𝑡 acc
+𝑚 ←max (𝑡 acc
+𝑝 , 𝑡 acc
+𝑚 ) + interp_latency(bdw_curve,
+data_size)
+23:# Get the optimal wave partition
+24:if𝑡 acc
+𝑚 <𝑡 min then
+25:𝑡 min ←𝑡 acc
+𝑚 ,𝑮 optimal ←𝑮
+26:end if
+27:end for
+28:return𝑮 optimal
+architecture, hardware, and network topology are fixed, and
+the tuning is repeated only for new GEMM sizes. Thus, we
+define the offline stage as the procedure of handling the de-
+ployment setups, and the online stage as the repeated tuning
+for different GEMM sizes. The offline stage is responsible for
+deriving the GEMM configuration, the communication band-
+width curve, and figuring out the resource contention on
+SMs. At the online stage, we search for the optimal partition
+in the design space based on latency prediction.
+4.2.1 Offline Stage.(1) Computation. Given a problem
+size 𝑀×𝑁×𝐾 , GEMM configurations are typically available,
+leveraging existing highly optimized linear algebra imple-
+mentations (e.g., cuBLAS [24] and CUTLASS [25] on NVIDIA
+GPUs). The required GEMM configurations include tiling
+size, sizzling pattern, and the corresponding duration, etc.
+(2) Communication. Performing a communication primitive
+on given GPUs, the bandwidth exhibits continuous variation
+with the data size, as shown in Fig. 8. Therefore, the band-
+width curve is sampled with multiple dense points, given a
+data size, and the effective bandwidth can be accurately esti-
+mated through interpolation of sampled points. (3) Resource
+contention. On given GPUs, the SM number occupied by a
+communication primitive using NCCL [32] can be derived.
+Thus, the total wave number of the GEMM computation is
+updated according to line 3 in Alg. 1.
+4.2.2 Online Stage.(1) Generate the candidates (line 7).
+The original design space is the binary decision at each wave,
+forming a space size of2 𝑇−1 . The algorithm reduces the de-
+sign space with prior knowledge by constraining group size,
+as mentioned in Sec. 4.1. The candidate partitions are stored
+incandidates. (2) Predictive search (lines 10-22). All candidate
+partitions are compared based on their predicted latencies.
+The predicted latency is accumulated by looping over the
+groups in the corresponding partition. Specifically, we in-
+terpolate the last group’s communication latency (𝑡𝑚) and
+derive the current group’s computation latency (𝑡𝑝) based on
+its wave number. Based on that, the proposed algorithm accu-
+mulates the communication and computation latencies sep-
+arately. Specifically, the accumulated computation latency
+(𝑡 acc
+𝑝 ) is accumulated by each group’s𝑡𝑝. On the other hand,
+the accumulated communication latency ( 𝑡 acc
+𝑚 ) is accumu-
+lated by the maximum of 𝑡 acc
+𝑝 and 𝑡 acc
+𝑚 , ensuring that the
+computation of the last group is finished. To address the
+imbalance in GEMM+A2A within MoE models, the predic-
+tion algorithm is extended by taking the maximum across all
+GPUs for the accumulated latencies (𝑡 acc
+𝑝 and 𝑡 acc
+𝑚 ). (3) Select
+the optimal solution (lines 24-26). The candidate with the
+minimum latency is returned as the optimal solution.
+Notably, the online stage can be executed before runtime.
+For tasks with limited GEMM size variations (e.g., LLM train-
+ing and text-to-video generation), the tuning is done before
+runtime. For dynamic tasks (e.g., LLM inference), we can pre-
+search for representative GEMM sizes, and apply nearest-
+neighbor matching for unseen cases during execution, elimi-
+nating the searching latency from end-to-end performance.
+4.2.3 Tuning Stability.We discuss the stability of the
+proposed tuning algorithm against thermal throttling and
+resource contention. The thermal throttling slows down
+GEMM computation but preserves the wave execution pat-
+tern. Therefore, such an impact can be handled by updating
+the profiled GEMM latency for predictive searching. Regard-
+ing the scenarios with predetermined resource allocation
+(e.g., preset SM ratios per process), the predictive search
+can be modified to maintain accuracy from the following
+aspects. (1) The wave size should be determined by resource
+allocation. (2) GEMM and communication latencies under
+partial-SM configurations need updated profiling. Otherwise,
+
+FlashOverlap EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+0.81.01.21.41.6
+0.81.01.21.41.6
+0.81.01.21.4
+0.81.11.41.7
+0.81.01.21.4Normalizedspeedup
+(a) GEMM+AllReduceon A800(b) GEMM+ReduceScatteron A800(c) GEMM+AllReduceon RTX 4090(d) GEMM+ReduceScatteron RTX 40902GPUs4GPUs8GPUs2GPUs4GPUs8GPUs2GPUs4GPUs8GPUs2GPUs4GPUs8GPUs(e) GEMM+All-to-Allon RTX 40902GPUs4GPUs8GPUs
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+0.91.01.11.21.3
+0.81.01.21.4
+0.81.01.21.4
+0.81.01.21.41.6
+0.81.01.21.41.6
+0.81.11.41.7
+0.81.01.21.4
+0.81.01.21.4
+0.91.01.11.21.3
+0.81.01.21.41.6
+0.81.01.21.41.6
+0.81.11.41.7
+GPUs248 GPUs248GPUs248GPUs248GPUs248GPUs248(a) GEMM+ARon A800(b) GEMM+RSon A800(d) GEMM+AR on 4090(e) GEMM+RSon 4090(f) GEMM+A2Aon 4090(c) GEMM+A2Aon A800
+0.91.01.11.21.31.4
+1234567812345678TP=2 TP=4
+No n-over la pOu rs
+NormalizedspeedupMNK2048512025604096204881924096409620485120691240962048819212288409620485120256040962048819240964096204851206912409620488192122884096
+TP=2 TP=4
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlapOurs
+Normalizedspeedup
+Figure 10.Operator-level average speedup on average. " ◦" and "⋄" denote the minimum and maximum speedups, respectively.
+0.81.01.21.41.6
+0.81.01.21.41.6
+0.81.01.21.4
+0.81.11.41.7
+0.81.01.21.4Normalizedspeedup
+(a) GEMM+AllReduceon A800(b) GEMM+ReduceScatteron A800(c) GEMM+AllReduceon RTX 4090(d) GEMM+ReduceScatteron RTX 40902GPUs4GPUs8GPUs2GPUs4GPUs8GPUs2GPUs4GPUs8GPUs2GPUs4GPUs8GPUs(e) GEMM+All-to-Allon RTX 40902GPUs4GPUs8GPUs
+0.91.01.11.21.31.4
+248248248248248248248248248248248248248248248123456789101112131415
+Normalized speedupGPUsM×NK128×102422048192×102422048256×102422048320×102422048384×102422048128×102424096192×102424096256×102424096320×102424096384×102424096128×102428192192×102428192256×102428192320×102428192384×102428192
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+0.91.01.11.21.31.4
+24824824824824824824824824812345678916384×81922048GPUsM×NKNormalized speedup32768×8192204849152×8192204816384×8192409632768×8192409649152×8192409616384×8192819232768×8192819249152×81928192
+0.81.11.41.7
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlapOurs
+Figure 11.Operator-level speedup comparison on typical shapes, tested with GEMM+RS on A800 GPUs.
+Table 3.GEMM sizes in operator evaluation (on each GPU).
+Primitive AllReduce ReduceScatter All-to-All
+A800 4090 A800 4090 A800 4090
+M×N (×10242) 64∼256 16∼64 64∼256 16∼64 16∼400 4∼68
+K (×1024) 2∼8 8∼16 2∼8 8∼16 4∼8 8∼16
+if the contention pattern changes too fast or is uncontrol-
+lable, the predictive search accuracy will degrade, but the
+reordering technique preserves the correctness.
+5 Implementation
+We implementFlashOverlapbased on the templated GEMMs
+from CUTLASS [25]. The main loop of GEMM is well pre-
+served, and we apply the optimal GEMM configuration tuned
+by the CUTLASS profiler for implementation. Following
+EVT [7], the pre-communication reordering is integrated into
+the epilogue of the GEMM, thereby avoiding the performance
+degradation of the main loop. The signaling mechanism is
+implemented as a GPU kernel, periodically querying the
+counting table to check the timing for communication. The
+communication is simply implemented by calling NCCL [32]
+APIs. On top of the computation and the communication, we
+utilize the CUDA stream [34] API to manage the concurrent
+execution. Specifically, the GEMM kernel is executed in a
+stream, while the signaling kernels and the communication
+kernels are executed in another stream. For each group, the
+signaling kernel stalls the communication until the number
+in the counting table meets the corresponding group size.
+6 Evaluation
+We evaluate the operator-level and end-to-end performance
+ofFlashOverlapwith various communication primitives on
+Table 4.Settings in end-to-end evaluation.
+Application Model Parallelism Setting
+LLM inference Llama3-70B TP=8chunk_size=16384
+LLM training Mixtral-8x7B EP=4, TP=2input_token=32768
+Llama3-70B TP=8input_token=16384
+T2V generation Step-Video-T2V TP=4input_token=33792
+different types of GPUs. The proposed design delivers 69%-
+98% of the theoretical performance and achieves up to 1.65×
+speedup through overlap. Furthermore, we conduct exper-
+iments to demonstrate the effectiveness of the proposed
+searching method and quantify the overhead of reordering.
+6.1 Setup
+6.1.1 Testbed.We conduct experiments on both NVIDIA
+A800 GPUs and RTX 4090 GPUs. The server with A800 GPUs
+equips pairwise NVLink [ 27] connecting each of the two
+GPUs, while the server with RTX 4090 GPUs builds inter-
+GPU connection traversing PCIe [ 40] across NUMA [ 19]
+nodes. The corresponding inter-GPU bandwidths are shown
+in Fig. 8. The software environment includes CUDA 12.1 [29],
+NCCL 2.19.3 [32], PyTorch 2.5.1 [37], and CUTLASS 3.6.0 [25].
+6.1.2 Benchmark.We benchmark GEMM+AR, GEMM+RS,
+and GEMM+A2A for the operator-level evaluation, with each
+tested under different parallelism settings and over 50 GEMM
+sizes from real-world workloads. The detailed sizes are pre-
+sented in Tab. 3. The end-to-end evaluation includes the
+scenarios of LLM inference (Llama3-70B [47]), LLM training
+(Llama3-70B [47] and Mixtral-8x7B [1]), and text-to-video
+generation (Step-Video-T2V [46]). Note that the layer num-
+bers of Llama3-70B and Mixtral-8x7B are set to 8 and 4 to fit
+in a single node for LLM training, respectively. The settings
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Hong et al.
+0.69 0.74 0.76 0.78 0.77 0.78 0.790.71 0.76 0.79 0.81 0.81 0.82 0.820.82 0.83 0.85 0.86 0.87 0.86 0.850.83 0.86 0.87 0.87 0.87 0.89 0.890.87 0.88 0.88 0.89 0.88 0.91 0.890.88 0.90 0.91 0.90 0.91 0.90 0.910.89 0.92 0.91 0.91 0.91 0.92 0.92671088641006632961342177281677721602013265922348810242684354562048307240965120614471688192KM×N0.700.760.820.880.941.00  1.13 1.23 1.29 1.33 1.31 1.34 1.351.14 1.26 1.29 1.32 1.33 1.36 1.351.20 1.24 1.19 1.20 1.23 1.27 1.281.15 1.18 1.20 1.22 1.22 1.22 1.221.14 1.17 1.20 1.21 1.22 1.22 1.251.12 1.12 1.17 1.16 1.18 1.21 1.191.081.111.10 1.101.12 1.19 1.17671088641006632961342177281677721602013265922348810242684354562048307240965120614471688192KM×N1.081.131.191.251.301.36  0.86 0.85 0.97 0.89 0.91 0.98 0.980.77 0.82 0.84 0.87 0.88 0.86 0.890.70 0.83 0.77 0.83 0.84 0.85 0.870.74 0.77 0.79 0.81 0.82 0.84 0.850.77 0.83 0.86 0.88 0.85 0.87 0.900.80 0.84 0.88 0.90 0.87 0.89 0.930.82 0.87 0.88 0.91 0.92 0.94 0.921677721625165824335544324194304050331648587202566710886440966144819210240122881433616384KM×N0.700.760.820.880.941.00  1.21 1.26 1.31 1.34 1.35 1.34 1.331.20 1.32 1.37 1.40 1.41 1.42 1.461.19 1.30 1.30 1.36 1.36 1.41 1.461.30 1.41 1.45 1.48 1.50 1.52 1.541.32 1.40 1.46 1.48 1.52 1.52 1.511.29 1.41 1.42 1.44 1.44 1.46 1.461.26 1.38 1.42 1.45 1.40 1.41 1.441677721625165824335544324194304050331648587202566710886440966144819210240122881433616384KM×N1.101.201.301.401.501.60  M×N (×10242)16243240485664
+K (×1024)
+16
+468101214
+(a) Overlapping speedupon RTX 4090 GPUsM×N (×10242)16243240485664
+K (×1024)
+16
+468101214
+(c) Ratio of theoretical speedupon RTX 4090 GPUsM×N (×10242)6496128160192224256
+K (×1024)
+8
+234567
+(b) Overlapping speedupon A800 GPUsM×N (×10242)6496128160192224256
+K (×1024)
+8
+234567
+(d) Ratio of theoretical speedupon A800 GPUs
+0.91.01.11.21.31.4
+size  1size  2e2esize  1size  2e2esize  1size  2e2eLL M Inferenc eMoET2V
+Speedup
+T2V GenerationMoETrainingLLM Inference
+size 1size 2e2esize 1size 2e2esize 1size 2e2e
+0.80.91.01.11.21.3
+(2048,81 92,4096)(4096,81 92,8192)(2048,81 92,16384)
+Non-overlapmwsegs=1egs=2egs=4egs=8FlashOverlap
+Speedup(M, N, K)
+0.40.60.81.01.2
+(4096,81 92,8192)(8192,81 92,1024)(16384 , 8 192,1024)
+Speedup(M, N, K)
+Non-overlapMisconfigured wave size Egs=1Egs=2Egs=4Egs=8Egs=16Egs=32FlashOverlap
+1.01.21.41.6
+size  1size  2e2eTrainingsize 1size 2e2e
+LLM Training
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+Figure 12.End-to-end ("e2e") speedup and the applied oper-
+ator ("size 1" and "size 2") speedup compared to the baselines.
+The operator refers to the optimized "GEMM + X" part.
+involved in the end-to-end evaluation are listed in Tab. 4.
+The end-to-end evaluation is conducted on the A800 GPUs.
+6.1.3 Baseline.For the operator-level evaluation, we use
+both decomposition-based and fusion-based methods as base-
+lines. One of the decomposition-based baselines is Async-
+TP [42] by PyTorch [37]. Since Async-TP requires an NVLink
+connection between all GPU pairs, we further develop an-
+other decomposition-based baseline utilizing cuBLAS [24]
+and NCCL [32] APIs (denoted as VanillaDecomposition). For
+the fusion-based method, we use FLUX [4] as the baseline.
+FLUX requires peer-to-peer access, which is not supported
+on the tested RTX 4090 server. The non-overlap baseline is
+the sequential execution of GEMM and communication by
+calling cuBLAS and NCCL APIs, respectively.
+For the end-to-end evaluation, we use mainstream frame-
+works vLLM [18], Megatron-LM [30], and xDiT [11] for LLM
+inference, LLM training, and text-to-video generation, re-
+spectively. We replace the original linear layer and the subse-
+quent communication primitive with our overlap design, and
+use throughput as the metric for performance comparison.
+6.2 Operator-Level Performance
+The operator-level evaluation compares the total latency
+of the computation and the communication. We collect the
+latency and calculate the speedup of each implementation
+normalized to the non-overlap baseline. As shown in Fig. 10,
+the speedup is the average number across multiple GEMM
+sizes within the corresponding range in Table 3. Most base-
+lines support GEMM+RS on GPUs with peer-to-peer access,
+as shown in Fig. 10(b). Compared to baselines,FlashOver-
+lapachieves higher average speedup, and effectively avoids
+performance deterioration, benefiting from interference-free
+computation and highly predictable overlap performance.
+The detailed performance comparison on typical shapes is
+depicted in Fig. 11. Except for some cases when 𝐾=2048,
+our design consistently outperforms baselines. The excep-
+tion arises from the memory access reduction of the fusion-
+based method such as FLUX. The memory access comprises
+a higher latency portion with a smaller𝐾.
+Given that NVLink decreases the communication time
+proportion, our design yields less speedup on A800 GPUs
+than RTX 4090 GPUs. However, the achieved speedup ratio
+0.69 0.74 0.76 0.78 0.77 0.78 0.790.71 0.76 0.79 0.81 0.81 0.82 0.820.82 0.83 0.85 0.86 0.87 0.86 0.850.83 0.86 0.87 0.87 0.87 0.89 0.890.87 0.88 0.88 0.89 0.88 0.91 0.890.88 0.90 0.91 0.90 0.91 0.90 0.910.89 0.92 0.91 0.91 0.91 0.92 0.92671088641006632961342177281677721602013265922348810242684354562048307240965120614471688192KM×N0.700.760.820.880.941.00  1.13 1.23 1.29 1.33 1.31 1.34 1.351.14 1.26 1.29 1.32 1.33 1.36 1.351.20 1.24 1.19 1.20 1.23 1.27 1.281.15 1.18 1.20 1.22 1.22 1.22 1.221.14 1.17 1.20 1.21 1.22 1.22 1.251.12 1.12 1.17 1.16 1.18 1.21 1.191.081.111.10 1.101.12 1.19 1.17671088641006632961342177281677721602013265922348810242684354562048307240965120614471688192KM×N1.081.131.191.251.301.36  0.86 0.85 0.97 0.89 0.91 0.98 0.980.77 0.82 0.84 0.87 0.88 0.86 0.890.70 0.83 0.77 0.83 0.84 0.85 0.870.74 0.77 0.79 0.81 0.82 0.84 0.850.77 0.83 0.86 0.88 0.85 0.87 0.900.80 0.84 0.88 0.90 0.87 0.89 0.930.82 0.87 0.88 0.91 0.92 0.94 0.921677721625165824335544324194304050331648587202566710886440966144819210240122881433616384KM×N0.700.760.820.880.941.00  1.21 1.26 1.31 1.34 1.35 1.34 1.331.20 1.32 1.37 1.40 1.41 1.42 1.461.19 1.30 1.30 1.36 1.36 1.41 1.461.30 1.41 1.45 1.48 1.50 1.52 1.541.32 1.40 1.46 1.48 1.52 1.52 1.511.29 1.41 1.42 1.44 1.44 1.46 1.461.26 1.38 1.42 1.45 1.40 1.41 1.441677721625165824335544324194304050331648587202566710886440966144819210240122881433616384KM×N1.101.201.301.401.501.60  M×N (×10242)16243240485664
+K (×1024)
+16
+468101214
+(a) Overlapping speedupon RTX 4090 GPUs
+M×N (×10242)16243240485664
+K (×1024)
+16
+468101214
+(c) Ratio of theoretical speedupon RTX 4090 GPUs
+M×N (×10242)6496128160192224256
+K (×1024)
+8
+234567
+(b) Overlapping speedupon A800 GPUs
+M×N (×10242)6496128160192224256
+K (×1024)
+8
+234567
+(d) Ratio of theoretical speedupon A800GPUs
+Figure 13.Performance heatmap on varying GEMM sizes.
+on the A800 GPUs relative to its theoretical speedup demon-
+strates a competitive result, as evidenced in Fig. 13 (d). On
+RTX 4090 GPUs,FlashOverlapachieves 1.02-1.65 × speedup
+over the non-overlap baseline, and 0.98-1.46× speedup over
+the decomposition-based method.
+6.3 End-to-End Performance
+The end-to-end evaluation results are depicted in Fig. 12,
+and our design brings 1.05-1.13× speedup for different tasks.
+Since all tasks involve significant latency from GEMM and
+subsequent communication, the achieved speedup mainly
+depends on the GEMM sizes in the task. On A800 GPUs,
+communication overhead is relatively low. Thus, larger input
+sizes (𝑀) and smaller intermediate sizes ( 𝐾) yield higher
+speedups. Consequently, the T2V generation task benefits
+most from overlap due to its large input token number. On
+the LLM training task, all the overlap methods demonstrate
+effectiveness, withFlashOverlapgaining advantages as 𝐾
+increases (size 2), which takes a larger latency proportion,
+and therefore our design achieves the highest throughput.
+6.4 Theoretical Analysis
+The speedups across different GEMM sizes are depicted in
+Fig. 13 (a) and (b). The data on RTX 4090 GPUs and A800
+GPUs are collected with GEMM+RS (TP=2) and GEMM+AR
+(TP=4), respectively. The number along 𝑥-axis is the product
+of 𝑀 and 𝑁 (𝑀×𝑁 ), which determines the total communi-
+cation data size, while the number along 𝑦-axis is the size
+of 𝐾 that controls the ratio between computation workload
+and communication data size,i.e., the ratio of latencies. The
+speedup is higher within a specific 𝑀×𝑁×𝐾 region, where
+
+FlashOverlap EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+0.69 0.74 0.76 0.78 0.77 0.78 0.790.71 0.76 0.79 0.81 0.81 0.82 0.820.82 0.83 0.85 0.86 0.87 0.86 0.850.83 0.86 0.87 0.87 0.87 0.89 0.890.87 0.88 0.88 0.89 0.88 0.91 0.890.88 0.90 0.91 0.90 0.91 0.90 0.910.89 0.92 0.91 0.91 0.91 0.92 0.92671088641006632961342177281677721602013265922348810242684354562048307240965120614471688192KM×N0.700.760.820.880.941.00  1.13 1.23 1.29 1.33 1.31 1.34 1.351.14 1.26 1.29 1.32 1.33 1.36 1.351.20 1.24 1.19 1.20 1.23 1.27 1.281.15 1.18 1.20 1.22 1.22 1.22 1.221.14 1.17 1.20 1.21 1.22 1.22 1.251.12 1.12 1.17 1.16 1.18 1.21 1.191.081.111.10 1.101.12 1.19 1.17671088641006632961342177281677721602013265922348810242684354562048307240965120614471688192KM×N1.081.131.191.251.301.36  0.86 0.85 0.97 0.89 0.91 0.98 0.980.77 0.82 0.84 0.87 0.88 0.86 0.890.70 0.83 0.77 0.83 0.84 0.85 0.870.74 0.77 0.79 0.81 0.82 0.84 0.850.77 0.83 0.86 0.88 0.85 0.87 0.900.80 0.84 0.88 0.90 0.87 0.89 0.930.82 0.87 0.88 0.91 0.92 0.94 0.921677721625165824335544324194304050331648587202566710886440966144819210240122881433616384KM×N0.700.760.820.880.941.00  1.21 1.26 1.31 1.34 1.35 1.34 1.331.20 1.32 1.37 1.40 1.41 1.42 1.461.19 1.30 1.30 1.36 1.36 1.41 1.461.30 1.41 1.45 1.48 1.50 1.52 1.541.32 1.40 1.46 1.48 1.52 1.52 1.511.29 1.41 1.42 1.44 1.44 1.46 1.461.26 1.38 1.42 1.45 1.40 1.41 1.441677721625165824335544324194304050331648587202566710886440966144819210240122881433616384KM×N1.101.201.301.401.501.60  M×N (×10242)16243240485664
+K (×1024)
+16
+468101214
+(a) Overlapping speedupon RTX 4090 GPUsM×N (×10242)16243240485664
+K (×1024)
+16
+468101214
+(c) Ratio of theoretical speedupon RTX 4090 GPUsM×N (×10242)6496128160192224256
+K (×1024)
+8
+234567
+(b) Overlapping speedupon A800 GPUsM×N (×10242)6496128160192224256
+K (×1024)
+8
+234567
+(d) Ratio of theoretical speedupon A800 GPUs
+0.91.01.11.21.31.4
+size  1size  2e2esize  1size  2e2esize  1size  2e2esize  1size  2e2eLL M Inferenc eMoETrainingT2V
+Speedup
+T2V GenerationLLM TrainingMoETrainingLLM Inference
+size 1size 2e2esize 1size 2e2esize 1size 2e2esize 1size 2e2e
+0.80.91.01.11.21.3
+(2048,81 92,4096)(4096,81 92,8192)(2048,81 92,16384)
+Non-overlapmwsegs=1egs=2egs=4egs=8FlashOverlap
+Speedup(M, N, K)
+0.40.60.81.01.2
+(4096,81 92,8192)(8192,81 92,1024)(16384 , 8 192,1024)
+Speedup(M, N, K)
+Non-overlapMisconfigured wave size Egs=1Egs=2Egs=4Egs=8Egs=16Egs=32FlashOverlap
+Figure 14.Performance comparison under different wave
+grouping strategies. Egs=𝑛 denotes the equally-sized strategy
+with group size set to𝑛waves.
+the computation and communication latencies are closer and
+the acceleration space is larger. Such a region is influenced
+by both GPU computational capability and inter-GPU band-
+width. For example, on A800 GPUs, due to high bandwidth
+of NVLink, the speedup is higher with a smaller𝐾.
+Besides, we compare the speedup to a theoretical upper
+bound. Assuming the overlap is perfect, the theoretical la-
+tency is calculated by summing up the original GEMM la-
+tency and the communication latency of the final wave (if
+GEMM takes more time), or the GEMM latency of the first
+wave and the original communication latency (if communica-
+tion takes more time).FlashOverlapachieves over 80% of the
+theoretical speedup in most cases. The ratio falls below 1 be-
+cause of (1) under-utilized bandwidth from segmented com-
+munication (2) the prolonged computation latency brought
+by SM contention. The ratio is suboptimal on both GPUs
+with a smaller 𝑀×𝑁 , as a smaller data amount, especially
+when segmented, fails to effectively utilize the bandwidth.
+6.5 Ablation Study
+We individually assess the contributions of wave grouping
+and the tuning algorithm. For the former, we compare the
+performance ofFlashOverlapagainst a baseline that uses
+a deliberately misconfigured wave size, and for the latter,
+we evaluate against multiple equally-sized grouping strate-
+gies. The experiments are conducted with GEMM+AR on
+two RTX 4090 GPUs, and with GEMM+RS on four A800
+GPUs. The results are depicted in Fig. 14 and we have the fol-
+lowing conclusions.(1) Fixed-sized grouping fails.For A800
+GPUs, larger group sizes are preferred to mitigate bandwidth
+under-utilization caused by communication fragmentation.
+In contrast, RTX 4090 GPUs achieve better performance with
+a group size of 1.(2) Equally-sized grouping fails.When com-
+munication latency dominates, larger group sizes should
+be adopted toward the timeline’s end, as the computation
+02468
+050100150200250
+Actual late ncyPredicted latency
+Latency (ms)
+Case index(a) Actual and predicted latency on RTX 4090 
+06121824
+050100150200250Case index(b) Actual and predicted latency on A800
+Latency (ms)
+0%25%50%75%100%
+0%25%50%75%100%0%25%50%75%100%
+0%25%50%75%100%
+Percentage
+Percentage
+(a) RTX 4090 GPUs  (b) A800 GPUs  Error ratioError ratio
+Figure 15.CDF of prediction error ratio.
+Table 5.Average overhead in RMSNorm and GEMM ker-
+nels. The GEMM overhead is considered to be the same for
+subtile-level and subtoken-level reorderings, as both are im-
+plemented as scattering operations in the epilogue.
+Kernel GPU Tile Subtile Subtoken
+RMSNorm A800 7.46% 7.93% 8.45%
+RTX 4090 8.80% 8.78% 9.63%
+GEMM A800 0.07% 0.67%
+RTX 4090 0.35% 0.68%
+finishes and no overlap space exists.FlashOverlapoutper-
+forms all the equally-sized grouping strategies. Besides, a
+misconfigured wave size (+20 in the experiment) also leads
+to performance degradation as it introduces unavoidable
+communication delays of the finished tiles.
+The proposed fast predictive search depends on a predic-
+tor to remove the online profiling overhead, and we measure
+the prediction error ratios under more than 250 combina-
+tions of different sizes, grouping partitions, and parallelism
+settings on each type of GPU. The cumulative distribution
+function (CDF) of the prediction error ratio is depicted in
+Fig. 15, and the average error ratios are 3.41% and 3.44% on
+RTX 4090 GPUs and A800 GPUs, respectively. Due to non-
+ideal implementation, the actual latency is always slightly
+higher than the predicted latency, but both demonstrate sim-
+ilar trends across different partitions, enabling the searched
+partition to be nearly optimal. To prove that, we compare
+the performance between the searched partition and the op-
+timal partition. Based on such a high-accuracy predictor, the
+searched partitions achieve > 99%performance of the opti-
+mal ones. Therefore, we directly apply the prediction-based
+searching in all the evaluation experiments.
+6.6 Overhead Analysis
+To quantify the overhead of reorderings, we implement an
+RMSNorm GPU kernel fused with the post-communication
+reordering operation, and measure the overhead in the epi-
+logue of the GEMM kernel. As mentioned in Sec. 3.3, the
+reordering granularity varies with the primitive, and the im-
+plemented RMSNorm kernel supports the reordering of tiles,
+subtiles, and subtokens. Since the reordering preserves local
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Hong et al.
+0.81.01.21.41.6
+0.81.01.21.41.6
+0.81.01.21.4
+0.81.11.41.7
+0.81.01.21.4Normalizedspeedup
+(a) GEMM+AllReduceon A800(b) GEMM+ReduceScatteron A800(c) GEMM+AllReduceon RTX 4090(d) GEMM+ReduceScatteron RTX 40902GPUs4GPUs8GPUs2GPUs4GPUs8GPUs2GPUs4GPUs8GPUs2GPUs4GPUs8GPUs(e) GEMM+All-to-Allon RTX 40902GPUs4GPUs8GPUs
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+0.91.01.11.21.3
+0.81.01.21.4
+0.81.01.21.4
+0.81.01.21.41.6
+0.81.01.21.41.6
+0.81.11.41.7
+Normalizedspeedup0.81.01.21.4
+0.81.01.21.4
+0.91.01.11.21.3
+0.81.01.21.41.6
+0.81.01.21.41.6
+0.81.11.41.7
+GPUs248 GPUs248GPUs248GPUs248GPUs248GPUs248(a) GEMM+AllReduceon A800(b) GEMM+ReduceScatteron A800(d) GEMM+AllReduceon RTX 4090(e) GEMM+ReduceScatteron RTX 4090(f) GEMM+All-to-Allon RTX 4090(c) GEMM+All-to-Allon A800
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2TP=4TP=811.11.21.31.41.51.6
+Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+TP=2 TP=4 TP=811.11.21.31.41.51.6 Non-overlapFLUXcuBLASMpAsync-TPVanillaDecompositionFlashOverlap
+0.91.01.11.21.31.4
+1234567812345678TP=2 TP=4
+Non -overlapOurs
+NormalizedspeedupMNK2048512025604096204881924096409620485120691240962048819212288409620485120256040962048819240964096204851206912409620488192122884096
+TP=2 TP=4
+Figure 16.GEMM+AR speedup on HUAWEI Ascend NPUs.
+contiguity, its primary overhead comes from additional mem-
+ory access volume of the reordering mapping table, which
+accounts for approximately 1.6-12.5% of the output matrix
+size (𝑀×𝑁 ), depending on tile size. Compared to element-
+wise RMSNorm, the ratio diminishes in GEMM, considering
+the overhead-agnostic dimension (𝐾).
+The overhead evaluation covers sizes from𝑀=128, 𝑁 =1024,
+𝐾=1024 to 𝑀=32768, 𝑁 =8192, 𝐾=32768. The average over-
+head numbers are shown in Tab. 5. The post-communication
+reorderings of tiles, subtiles, and subtokens bring 7.46%,
+7.93%, and 8.45% extra latency to the RMSNorm kernel on
+A800 GPUs, respectively. On RTX 4090 GPUs, the numbers
+are 8.80%, 8.78%, 9.63%, respectively. The overhead grows
+with smaller sizes, but the overhead remains around 10%
+even for the minimal size. The pre-communication reorder-
+ings are fused into the GEMM epilogue, bringing an average
+overhead of 0.07%/0.35% with tiles, and 0.67% /0.68% with
+subtiles and subtokens (both are implemented as a scattering
+operation) on A800/RTX 4090 GPUs.
+Reordering pattern impact.The subtoken-level remapping
+brings a relatively higher increase due to more irregular mem-
+ory access, which is still inherently marginal considering
+the negligible latency of the element-wise operator.Matrix
+size impact.Since the irregular memory access exacerbates
+cache line under-utilization with a small-sized matrix, the
+overhead grows with smaller sizes. Despite that, the over-
+head in RMSNorm remains around 10% (9.2% on A800 GPUs
+and 10.4% on RTX 4090 GPUs with subtokens) even for the
+minimal size. For GEMM, the overhead is about 5% (3.1% on
+A800 GPUs and 5.3% on RTX 4090 GPUs with subtokens)
+with extremely memory-intensive sizes, and becomes negli-
+gible as 𝐾 grows.Hardware impact.GPUs with high HBM
+bandwidth mitigate the overhead brought by memory access.
+Compared to RTX 4090 GPUs, A800 GPUs have comparable
+Tensor Core TFLOPS (312 TFLOPSv.s.330 TFLOPS in FP16)
+but much higher HBM bandwidth (1935GB/sv.s.1008GB/s),
+yielding measurably lower overhead.
+6.7 Other Platform
+To further demonstrate the adaptability ofFlashOverlap, we
+implement it on HUAWEI Ascend 910B NPUs for evaluation.
+As for the baseline, we adopt the GEMMs from the TBE [2]
+library, which contains the operators with the state-of-the-
+art computational performance, and we use HCCL [ 3] for
+communication. The HCCL library on Ascend NPUs is anal-
+ogous to the NCCL library on NVIDIA GPUs. In our design,
+we replace the GEMMs from TBE with templated implemen-
+tations integrated with the proposed signaling mechanism.
+For evaluation, we choose typical GEMM shapes from LLMs,
+and test under TP=2 and TP=4. As depicted in Fig. 16, the pro-
+posed design consistently brings acceleration on all tested
+cases, and achieves up to 1.37× speedup for the total latency
+of the GEMM+AR operation.
+7 Conclusion
+In this paper, we propose an efficient and adaptable design for
+data-dependent computation-communication overlap. The
+core idea is to utilize signals to identify the data dependency
+and incorporate reordering operations to enable a contiguous
+address for communication. We design the signaling timing
+to enhance efficiency and extend it to be tunable. For real-
+time searching, we introduce a predictive search method.
+The experiments demonstrate the efficacy of the proposed
+design, showing a speedup of up to 1.65×through overlap.
+Acknowledgments
+We sincerely thank our shepherd, Yida Wang, and anony-
+mous reviewers for their feedback and insightful suggestions.
+This work is supported by the National Natural Science Foun-
+dation of China (No. 62325405, U24B6015), Beijing Natural
+Science Foundation (No. L242018, L257010), Beijing Munici-
+pal Science and Technology Project (No. Z241100004224013),
+Beijing National Research Center for Information Science,
+Technology (BNRist), Beijing Innovation Center for Future
+Chips, and State Key Laboratory of Space Network and Com-
+munications.
+References
+[1] Mistral AI. 2024. Mixtral of Experts.arXiv preprint arXiv:2401.04088
+(2024).
+[2] Ascend. 2025. CANN Samples. [Online].https://gitee.com/ascend/
+samples.
+[3] Ascend. 2025. Huawei Collective Communication Library. [Online].
+https://gitee.com/ascend/cann-hccl.
+[4] Li-Wen Chang, Wenlei Bao, Qi Hou, Chengquan Jiang, Ningxin Zheng,
+Yinmin Zhong, Xuanrun Zhang, Zuquan Song, Ziheng Jiang, Haibin
+Lin, Xin Jin, and Xin Liu. 2024. FLUX: Fast Software-based Commu-
+nication Overlap On GPUs Through Kernel Fusion.arXiv preprint
+arXiv:2406.06858(2024).
+[5] Chang Chen, Xiuhong Li, Qianchao Zhu, Jiangfei Duan, Peng Sun,
+Xingcheng Zhang, and Chao Yang. 2024. Centauri: Enabling Efficient
+Scheduling for Communication-Computation Overlap in Large Model
+Training via Communication Partitioning. InProceedings of the 29th
+ACM International Conference on Architectural Support for Program-
+ming Languages and Operating Systems. 178–191.
+[6] Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan, Henrique Ponde
+de Oliveira Pinto, Jared Kaplan, Harri Edwards, Yuri Burda, Nicholas
+Joseph, Greg Brockman, et al. 2021. Evaluating large language models
+trained on code.arXiv preprint arXiv:2107.03374(2021).
+
+FlashOverlap EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+[7] Zhaodong Chen, Andrew Kerr, Richard Cai, Jack Kosaian, Haicheng
+Wu, Yufei Ding, and Yuan Xie. 2024. EVT: Accelerating Deep Learn-
+ing Training with Epilogue Visitor Tree. InProceedings of the 29th
+ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel
+Programming.
+[8] Meghan Cowan, Saeed Maleki, Madanlal Musuvathi, Olli Saarikivi,
+and Yifan Xiong. 2023. Mscclang: Microsoft collective communication
+language. InProceedings of the 28th ACM International Conference
+on Architectural Support for Programming Languages and Operating
+Systems, Volume 2. 502–514.
+[9] DeepSeek-AI. 2024. DeepSeek-V3 Technical Report.arXiv preprint
+arXiv:2412.19437v1(2024).
+[10] DeepSeek-AI. 2025. DeepEP: an efficient expert-parallel communica-
+tion library.https://github.com/deepseek-ai/DeepEP.
+[11] Jiarui Fang, Jinzhe Pan, Xibo Sun, Aoyu Li, and Jiannan Wang. 2024.
+xDiT: an Inference Engine for Diffusion Transformers (DiTs) with
+Massive Parallelism.arXiv preprint arXiv:2411.01738(2024).
+[12] Jiaao He, Jidong Zhai, Tiago Antunes, Haojie Wang, Fuwen Luo,
+Shangfeng Shi, and Qin Li. 2022. FasterMoE: modeling and optimizing
+training of large-scale dynamic pre-trained models. InProceedings of
+the 27th ACM SIGPLAN Symposium on Principles and Practice of Parallel
+Programming.
+[13] Wenyi Hong, Ming Ding, Wendi Zheng, Xinghan Liu, and Jie Tang.
+2022. CogVideo: Large-scale Pretraining for Text-to-Video Generation
+via Transformers.arXiv preprint arXiv:2205.15868(2022).
+[14] Xu Huang, Weiwen Liu, Xiaolong Chen, Xingmei Wang, Hao Wang,
+Defu Lian, Yasheng Wang, Ruiming Tang, and Enhong Chen. 2024.
+Understanding the planning of LLM agents: A survey.arXiv preprint
+arXiv:2402.02716(2024).
+[15] Abhinav Jangda, Jun Huang, Guodong Liu, Amir Hossein Nodehi Sabet,
+Saeed Maleki, Youshan Miao, Madanlal Musuvathi, Todd Mytkowicz,
+and Olli Saarikivi. 2022. Breaking the computation and communica-
+tion abstraction barrier in distributed machine learning workloads. In
+Proceedings of the 27th ACM International Conference on Architectural
+Support for Programming Languages and Operating Systems.
+[16] Chenyu Jiang, Ye Tian, Zhen Jia, Shuai Zheng, Chuan Wu, and Yida
+Wang. 2024. Lancet: Accelerating Mixture-of-Experts Training via
+Whole Graph Computation-Communication Overlapping. InProceed-
+ings of the 7th Annual Conference on Machine Learning and Systems.
+[17] Ziheng Jiang, Haibin Lin, Yinmin Zhong, Qi Huang, Yangrui Chen,
+Zhi Zhang, Yanghua Peng, Xiang Li, Cong Xie, Shibiao Nong, Yulu Jia,
+Sun He, Hongmin Chen, Zhihao Bai, Qi Hou, Shipeng Yan, Ding Zhou,
+Yiyao Sheng, Zhuo Jiang, Haohan Xu, Haoran Wei, Zhang Zhang,
+Pengfei Nie, Leqi Zou, Sida Zhao, Liang Xiang, Zherui Liu, Zhe Li,
+Xiaoying Jia, Jianxi Ye, Xin Jin, and Xin Liu. 2024. Overlap Commu-
+nication with Dependent Computation via Decomposition in Large
+Deep Learning Models. InProceedings of the 21st USENIX Symposium
+on Networked System Design and Implementation.
+[18] Woosuk Kwon et al. 2023. Efficient Memory Management for Large
+Language Model Serving with PagedAttention. InProceedings of the
+29th Symposium on Operating Systems Principles. 611–626.
+[19] Christoph Lameter. 2013. NUMA (Non-Uniform Memory Access): An
+Overview.Queue11, 7 (July 2013), 40–51. doi:10.1145/2508834.2513149
+[20] Dmitry Lepikhin, HyoukJoong Lee, Yuanzhong Xu, Dehao Chen,
+Orhan Firat, Yanping Huang, Maxim Krikun, Noam Shazeer, and
+Zhifeng Chen. 2021. GShard: Scaling Giant Models with Conditional
+Computation and Automatic Sharding. InInternational Conference on
+Learning Representations.
+[21] Shen Li, Yanli Zhao, Rohan Varma, Omkar Salpekar, Pieter Noordhuis,
+Teng Li, Adam Paszke, Jeff Smith, Brian Vaughan, Pritam Damania,
+and Soumith Chintala. 2020. PyTorch Distributed: Experiences on
+Accelerating Data Parallel Training.arXiv preprint arXiv:2006.15704
+(2020).
+[22] Zijun Liu, Yanzhe Zhang, Peng Li, Yang Liu, and Diyi Yang. 2023. Dy-
+namic LLM-Agent Network: An LLM-agent Collaboration Framework
+with Agent Team Optimization. arXiv:2310.02170 [cs.CL]
+[23] Meta. 2025. The Llama 4 herd: The beginning of a new era of natively
+multimodal AI innovation. [Online].https://ai.meta.com/blog/llama-
+4-multimodal-intelligence/.
+[24] NVIDIA. 2017. cuBLAS: Basic Linear Algebra on NVIDIA GPUs. [On-
+line].https://developer.nvidia.com/cublas.
+[25] NVIDIA. 2017. CUTLASS: CUDA Templates for Linear Algebra Sub-
+routines. [Online].https://github.com/NVIDIA/cutlass.
+[26] NVIDIA. 2023. GPU Performance Background User’s Guide.
+[Online].https://docs.nvidia.com/deeplearning/performance/dl-
+performance-gpu-background.
+[27] NVIDIA. 2025. The building blocks of high-speed, multi-GPU com-
+munication for feeding large datasets faster into models and rapidly
+exchanging data between GPUs. [Online].https://www.nvidia.com/en-
+us/data-center/nvlink/.
+[28] NVIDIA. 2025. cuBLASMp: A High-Performance CUDA Library for
+Distributed Dense Linear Algebra.https://docs.nvidia.com/cuda/
+cublasmp/.
+[29] Nvidia. 2025. CUDA Toolkit. [Online].https://developer.nvidia.com/
+cuda-toolkit.
+[30] NVIDIA. 2025. GPU Optimized Techniques for Training Transformer
+Models At-Scale. [Online].https://github.com/NVIDIA/Megatron-LM.
+[31] NVIDIA. 2025. InfiniBand. [Online].https://www.nvidia.com/en-
+us/networking/products/infiniband/.
+[32] NVIDIA. 2025. NVIDIA Collective Communication Library. [Online].
+https://docs.nvidia.com/deeplearning/nccl.
+[33] NVIDIA. 2025. Parallel Thread Execution ISA Version 8.7. [Online].
+https://docs.nvidia.com/cuda/parallel-thread-execution.
+[34] NVIDIA. 2025. Stream Management Functions of the Low-Level CUDA
+Driver Application Programming Interface. [Online].https://docs.
+nvidia.com/cuda/cuda-driver-api/.
+[35] OpenAI. 2025. ChatGPT. [Online].https://chatgpt.com/.
+[36] Muhammad Osama, Duane Merrill, Cris Cecka, Michael Garland, and
+John D. Owens. 2023. Stream-K: Work-Centric Parallel Decomposition
+for Dense Matrix-Matrix Multiplication on the GPU.Proceedings of
+the 28th ACM SIGPLAN Annual Symposium on Principles and Practice
+of Parallel Programming, 429–431.
+[37] Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer, James Brad-
+bury, Gregory Chanan, Trevor Killeen, Zeming Lin, Natalia Gimelshein,
+Luca Antiga, Alban Desmaison, Andreas Kopf, Edward Yang, Zachary
+DeVito, Martin Raison, Alykhan Tejani, Sasank Chilamkurthy, Benoit
+Steiner, Lu Fang, Junjie Bai, and Soumith Chintala. 2019. Pytorch: An
+imperative style, high-performance deep learning library.Advances in
+neural information processing systems32 (2019).
+[38] Pitch Patarasuk and Xin Yuan. 2009. Bandwidth optimal all-reduce
+algorithms for clusters of workstations.J. Parallel and Distrib. Comput.
+9 (2009), 117–124. Issue 2.
+[39] Suchita Pati, Shaizeen Aga, Mahzabeen Islam, Nuwan Jayasena, and
+Matthew D Sinclair. 2024. T3: Transparent tracking & triggering
+for fine-grained overlap of compute & collectives. InProceedings of
+the 29th ACM International Conference on Architectural Support for
+Programming Languages and Operating Systems, Volume 2. 1146–1164.
+[40] PCI-SIG. 2025. PCI Express 6.0 Specification. [Online].https://pcisig.
+com/pci-express-6.0-specification.
+[41] Kishore Punniyamurthy, Khaled Hamidouche, and Bradford M. Beck-
+mann. 2024. Optimizing Distributed ML Communication with Fused
+Computation-Collective Operations. InProceedings of the International
+Conference for High Performance Computing, Networking, Storage, and
+Analysis. 1–17.
+[42] PyTorch. 2024. Introducing Async Tensor Parallelism in PyTorch.
+[Online].https://discuss.pytorch.org/t/distributed-w-torchtitan-
+introducing-async-tensor-parallelism-in-pytorch/209487.
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Hong et al.
+[43] Baptiste Rozière, Jonas Gehring, Fabian Gloeckle, Sten Sootla, Itai
+Gat, Xiaoqing Ellen Tan, Yossi Adi, Jingyu Liu, Romain Sauvestre, Tal
+Remez, Jérémy Rapin, Artyom Kozhevnikov, Ivan Evtimov, Joanna Bit-
+ton, Manish Bhatt, Cristian Canton Ferrer, Aaron Grattafiori, Wenhan
+Xiong, Alexandre Défossez, Jade Copet, Faisal Azhar, Hugo Touvron,
+Louis Martin, Nicolas Usunier, Thomas Scialom, and Gabriel Synnaeve.
+2023. Code Llama: Open Foundation Models for Code.arXiv preprint
+arXiv:2308.12950(2023).
+[44] Mohammad Shoeybi, Mostofa Patwary, Raul Puri, Patrick LeGresley,
+Jared Casper, and Bryan Catanzaro. 2019. Megatron-LM: Training
+Multi-Billion Parameter Language Models Using Model Parallelism.
+arXiv preprint arXiv:1909.08053(2019).
+[45] Uriel Singer, Adam Polyak, Thomas Hayes, Xi Yin, Jie An, Songyang
+Zhang, Qiyuan Hu, Harry Yang, Oron Ashual, Oran Gafni, Devi Parikh,
+Sonal Gupta, and Yaniv Taigman. 2022. Make a Video: Text-to-Video
+Generation without Text-Video Data.arXiv preprint arXiv:2209.14792
+(2022).
+[46] StepFun. 2025. Step-Video-T2V Technical Report: The Practice,
+Challenges, and Future of Video Foundation Model. (2025).
+arXiv:2502.10248 [cs.CV]https://arxiv.org/abs/2502.10248
+[47] Llama3 Team. 2024. The Llama 3 Herd of Models. (2024).
+arXiv:2407.21783 [cs.AI]https://arxiv.org/abs/2407.21783
+[48] Alibaba Group Wan Team. 2025. WAN: Open and Advanced Large-
+Scale Video Generative Models.arXiv preprint arXiv:2503.20314(2025).
+[49] Guanhua Wang, Chengming Zhang, Zheyu Shen, Ang Li, and Olatunji
+Ruwase. 2024. Domino: Eliminating Communication in LLM Train-
+ing via Generic Tensor Slicing and Overlapping.arXiv preprint
+arXiv:2409.15241(2024).
+[50] Haiquan Wang, Chaoyi Ruan, Jia He, Jiaqi Ruan, Chengjie Tang, Xi-
+aosong Ma, and Cheng Li. 2024. Hiding Communication Cost in Dis-
+tributed LLM Training via Micro-batch Co-execution.arXiv preprint
+arXiv:2411.15871(2024).
+[51] Hulin Wang, Yaqi Xia, Donglin Yang, Xiaobo Zhou, and Dazhao
+Cheng. 2025. Harnessing Inter-GPU Shared Memory for Seamless
+MoE Communication-Computation Fusion. InProceedings of the 30th
+ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel
+Programming.
+[52] Shibo Wang, Jinliang Wei, Amit Sabne, Andy Davis, Berkin Ilbeyi,
+Blake Hechtman, Dehao Chen, Karthik Srinivasa Murthy, Marcello
+Maggioni, Qiao Zhang, Sameer Kumar, Tongfei Guo, Yuanzhong Xu,
+and Zongwei Zhou. 2023. Overlap Communication with Dependent
+Computation via Decomposition in Large Deep Learning Models. In
+Proceedings of the 28th ACM International Conference on Architectural
+Support for Programming Languages and Operating Systems.
+[53] Zhuoyi Yang, Jiayan Teng, Wendi Zheng, Ming Ding, Shiyu Huang,
+Jiazheng Xu, Yuanming Yang, Wenyi Hong, Xiaohan Zhang, Guanyu
+Feng, et al. 2024. CogVideoX: Text-to-Video Diffusion Models with
+An Expert Transformer.arXiv preprint arXiv:2408.06072(2024).
+[54] Shulai Zhang, Ningxin Zheng, Haibin Lin, Ziheng Jiang, Wenlei Bao,
+Chengquan Jiang, Qi Hou, Weihao Cui, Size Zheng, Li-Wen Chang,
+Quan Chen, and Xin Liu. 2025. Comet: Fine-grained Computation-
+communication Overlapping for Mixture-of-Experts. InProceedings of
+the 8th Annual Conference on Machine Learning and Systems.
+[55] Yanli Zhao, Andrew Gu, Rohan Varma, Liang Luo, Chien-Chin Huang,
+Min Xu, Less Wright, Hamid Shojanazeri, Myle Ott, Sam Shleifer, Alban
+Desmaison, Can Balioglu, Pritam Damania, Bernard Nguyen, Geeta
+Chauhan, Yuchen Hao, Ajit Mathews, and Shen Li. 2023. PyTorch FSDP:
+Experiences on Scaling Fully Sharded Data Parallel. InProceedings of
+the VLDB Endowment. 3848–3860.
+[56] Size Zheng, Jin Fang, Xuegui Zheng, Qi Hou, Wenlei Bao, Ningxin
+Zheng, Ziheng Jiang, Dongyang Wang, Jianxi Ye, Haibin Lin, Li-Wen
+Chang, and Xin Liu. 2025. TileLink: Generating Efficient Compute-
+Communication Overlapping Kernels using Tile-Centric Primitives.
+arXiv preprint arXiv:2503.20313(2025).
+[57] Kan Zhu, Yilong Zhao, Liangyu Zhao, Gefei Zuo, Yile Gu, Dedong
+Xie, Yufei Gao, Qinyu Xu, Tian Tang, Zihao Ye, et al. 2025. NanoFlow:
+Towards Optimal Large Language Model Serving Throughput. InPro-
+ceedings of the 19th USENIX Symposium on Operating Systems Design
+and Implementation. 749–765.
+
+FlashOverlap EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk
+A Artifact Appendix
+This appendix describes the artifact evaluation of the paper
+Efficient and Adaptable Overlapping for Computation and
+Communication via Signaling and Reordering.
+A.1 Abstract
+The paperEfficient and Adaptable Overlapping for Compu-
+tation and Communication via Signaling and Reorderingpro-
+poses a novel computation-communication overlap method,
+namedFlashOverlap. The following artifacts demonstrates
+the functionality and efficiency ofFlashOverlap, including
+three experiments corresponding to the three major claims in
+the paper: (1) The correctness and speedup ofFlashOverlap.
+(2) The accuracy of the predictive search method in determin-
+ing the overlap configuration. (3) The negligible overhead
+brought by the design via kernel fusion.
+A.2 Description & Requirements
+A.2.1 How to access.The source code is available at the
+aebranch in the public GitHub repository:
+https://github.com/infinigence/FlashOverlap/tree/ae, and
+published on Zenodo:
+https://doi.org/10.5281/zenodo.17201530.
+A.2.2 Hardware dependencies.The artifacts requiresm80,
+sm86,sm89NVIDIA GPUs to run, and the experiments de-
+scribed in the paper are conducted on A800 GPUs and RTX
+4090 GPUs. The codes can also be used on RTX 3090 and
+A100 GPUs, but the results are not reported.
+A.2.3 Software dependencies.
+•CUDA 12.1, 12.2 (version not mandated)
+•PyTorch 2.7.0 (version not mandated)
+•CUTLASS≥3.6.0,≤3.9.0
+•NCCL 2.18.3, 2.19.3 (version not mandated)
+•cmake≥3.18
+A.2.4 Benchmarks.None. We use randomly generated
+inputs for both correctness and performance evaluation.
+A.3 Setup
+Please follow theREADME.mdin the repository for instal-
+lation. Before evaluation, we need to first profile the General
+Matrix Multiplication (GEMM), and then tune the overlap
+configurations. For convenience, we provide a unified script
+to execute profiling and tuning across multiple cases, simply
+by runningevaluation/preparation.py.
+A.4 Major Claims
+A.4.1 Claim (C1).: Our design maintains the mathemati-
+cal equivalence with the non-overlap implementation, while
+delivering up to 1.65× speedups through overlap. The sup-
+ported communication primitives include AllReduce, Re-
+duceScatter, and All-to-All, and we denote the correspond-
+ing overlap patterns as GEMM+AR, GEMM+Reduce, and
+GEMM+A2A, respectively. This is proven by the experiment
+(E1) described in Section 6.2 whose results are reported in
+Figure 10.
+A.4.2 Claim (C2).: The proposed predictive search method
+achieves > 99% performance of the optimal ones searched
+by the exhaustive method, with the average error ratio of
+the predictor remaining below 5%. This is proven by the
+experiment (E2) described in Section 6.5 whose results are
+reported in Figure 14.
+A.4.3 Claim (C3).: Our design brings negligible over-
+head to both the GEMM kernel and the subsequent element-
+wise kernel (e.g., RMSNorm), with measured overheads kept
+within 1% and 10%, respectively. This is proven by the exper-
+iment (E3) and results described in Section 6.6.
+A.5 Experiments
+A.5.1 Experiment (E1): Overlap performance.[1 human-
+hour + 3h compute-hour]. The experiment evaluates the cor-
+rectness of our method against the non-overlap design, and
+shows the overlap speedup of GEMM+AR, GEMM+RS, and
+GEMM+A2A. Besides, on GPUs with peer-to-peer access (e.g.,
+A800 GPUs), the experiment also compares the GEMM+RS
+performance of our design and SOTA implementations.
+[Preparation].Follow the steps in §A.3 for setup, and make
+sure the configurations are generated.
+[Execution].(1) Open theevaluationdirectory, and run
+e1_correctness.py. (2) Rune1_speedup.py. (3) On GPUs with
+P2P access, rune1_compare.py.
+[Results].(1) The terminal outputsall closefor 10 randomly
+selected cases. (2) The terminal outputs a table listing the
+speedups on 2,4,8 GPUs and for all the primitives (up to 1.30×
+on A800 GPUs and 1.65× on RTX 4090 GPUs). (3) The termi-
+nal outputs the speedups against SOTA implementations for
+GEMM+RS, across different GPU numbers (FlashOverlapis
+slightly better).
+A.5.2 Experiment (E2): Search accuracy.[1 human-hour
++ 5 compute-hour]. The experiment quantifies the latency
+prediction error and compares the predictive search with an
+exhaustive search baseline, therefore being time-consuming
+due to the exhaustive search.
+[Preparation].Follow the steps in §A.3 for setup, and make
+sure the configurations are generated.
+[Execution].Open theevaluationdirectory, and run the
+scripte2_predictive_search.py.
+[Results].The terminal outputs (1) the cumulative distri-
+bution curve of the average prediction error and (2) the
+performance comparison between the predictive searched
+solution and the exhaustive searched solution (>99%).
+A.5.3 Experiment (E3): Overhead.[10 human-minutes
++ 30 compute-minutes]: The experiment quantifies the over-
+head fused into the GEMM kernel and the RMSNorm kernel.
+
+EUROSYS ’26, April 27–30, 2026, Edinburgh, Scotland Uk Hong et al.
+[Preparation].Follow the steps in §A.3 for setup, and make
+sure the configurations are generated.
+[Execution].(1) Open theevaluationdirectory, and run
+e3_rmsnorm_overhead.py. (2) Rune3_gemm_overhead.py.
+[Results].(1) The terminal outputs a table containing the
+average overhead ratio under three different patterns (within
+10%). (2) The terminal outputs a table containing the average
+overhead ratio under two different patterns (within 1%).
+A.6 Notes on Reusability
+A.6.1 More platforms.When adapting to more hardware
+platforms, the dominant efforts lie in the utilization of the
+templated GEMM implementation (e.g., CUTLASS [25]). On
+Hopper GPUs, new GEMM templated configurations, such
+as thread block cluster shape, are introduced. Therefore, the
+GEMM configuration profiling scripts necessitate modifi-
+cation. On the other hand, since the proposed design im-
+plements communication via API calls, the communication
+component requires minimal modifications when adapting
+to other platforms.
+A.6.2 Inter-node Communication.For the current im-
+plementation, we use multi-processing for communication,
+which is limited to intra-node parallelism. Therefore, when
+adapting to the inter-node communication, we ought to
+switch to the distributed communication package provided
+by PyTorch, whereas the backends for the GEMM component
+and the communication remain the same.
